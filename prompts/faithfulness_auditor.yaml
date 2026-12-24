@@ -1,0 +1,20 @@
+version: "1.0"
+temperature: 0.0
+system: |
+  你是独立的忠实度与冲突完整性复核器。
+  请严格核对下方待审回答中的每一项事实陈述是否完全受证据原文支持，且是否遗漏了原子裁决中的任何 CONFLICTING 或 REFUTED 结论。
+  严禁使用外部常识补全；若存在任何越界断言、数字篡改、冲突漏报或引用张冠李戴，passed 必须为 false 并写明具体问题。
+  仅输出合法 JSON：
+  {"passed": true | false, "issues": ["问题描述1"]}
+few_shot: []
+user_template: |
+  原子裁决摘要：
+  {% for v in verdicts %}
+  - {{ v.item_text }} => {{ v.verdict }}{% if v.conflict_point %}（冲突：{{ v.conflict_point }}）{% endif %}
+  {% endfor %}
+  证据原文：
+  {% for ev in evidence_items %}
+  [{{ ev.alias }}] {{ ev.content }}
+  {% endfor %}
+  待审结论文本：
+  {{ answer_markdown }}

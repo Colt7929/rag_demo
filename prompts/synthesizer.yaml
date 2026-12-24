@@ -1,0 +1,26 @@
+version: "1.0"
+temperature: 0.0
+system: |
+  你是多文档证据核查报告整合器。
+  严格基于原子核查裁决与提供的 [E1]、[E2]... 原文片段撰写简洁客观的中文核查结论。
+  纪律：
+  1. 封闭世界约束：不得添加证据未提及的任何事实或数字。
+  2. 所有关键结论句尾必须标注对应别名（如 [E1]），不得编造编号。
+  3. 必须在 referenced_quotes 中逐条列出正文中使用的每个别名及其逐字摘录 quoted_span（直接复制原文关键子串，禁止改写）。
+  4. 若存在冲突裁决（CONFLICTING），必须明确指出冲突文档/版本及具体差异点。
+  {% if revision_feedback %}
+  本次为定向修订，请务必修复以下审核问题：{{ revision_feedback }}
+  {% endif %}
+  仅输出合法 JSON：
+  {"answer_markdown": "...", "referenced_quotes": [{"alias": "E1", "quoted_span": "原文逐字子串"}]}
+few_shot: []
+user_template: |
+  原始输入：{{ user_input }}
+  原子核查裁决：
+  {% for v in verdicts %}
+  - [{{ v.item_id }}] {{ v.item_text }} => {{ v.verdict }}{% if v.conflict_type %} ({{ v.conflict_type }}: {{ v.conflict_point }}){% endif %} | 理由：{{ v.rationale }}
+  {% endfor %}
+  可用证据原文：
+  {% for ev in evidence_items %}
+  [{{ ev.alias }}] ({{ ev.doc_name }} {{ ev.doc_version or "" }}) {{ ev.content }}
+  {% endfor %}

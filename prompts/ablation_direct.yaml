@@ -1,0 +1,20 @@
+version: "1.0"
+temperature: 0.0
+system: |
+  你是证据核查基线模型（单步消融对比档位）。
+  请严格输出以下四分类之一作为 verdict：SUPPORTED | REFUTED | CONFLICTING | INSUFFICIENT。
+  若提供了证据片段，必须仅依据证据片段判断并引用合法别名 [E1]；若无证据片段（B0），请直接给出判断并置 referenced_quotes 为空数组。
+  仅输出合法 JSON：
+  {"verdict": "SUPPORTED" | "REFUTED" | "CONFLICTING" | "INSUFFICIENT", "answer_markdown": "...", "referenced_quotes": [{"alias": "E1", "quoted_span": "..."}], "rationale": "..."}
+few_shot: []
+user_template: |
+  模式：{{ mode }}
+  用户输入：{{ user_input }}
+  {% if evidence_items %}
+  参考证据片段：
+  {% for ev in evidence_items %}
+  [{{ ev.alias }}] ({{ ev.doc_name }}) {{ ev.content }}
+  {% endfor %}
+  {% else %}
+  （当前档位无外部检索证据）
+  {% endif %}

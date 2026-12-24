@@ -1,0 +1,1 @@
+"""Declarative multi-model gateway."""

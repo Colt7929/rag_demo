@@ -1,0 +1,201 @@
+"""Pydantic request and response schemas for REST API (OpenAPI source)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class ErrorResponse(BaseModel):
+    error_code: str
+    message: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentUploadResponse(BaseModel):
+    doc_id: str
+    status: str = "INDEXING"
+
+
+class DocumentItem(BaseModel):
+    doc_id: str
+    doc_seq: int
+    filename: str
+    file_type: str
+    doc_version: Optional[str] = None
+    effective_date: Optional[str] = None
+    status: str
+    index_stage: Optional[str] = None
+    index_progress: int = 0
+    error_message: Optional[str] = None
+    parent_count: int = 0
+    evidence_count: int = 0
+    char_count: int = 0
+    created_at: datetime
+
+
+class ChunkItem(BaseModel):
+    ev_id: str
+    parent_id: str
+    section_title: Optional[str] = None
+    page_no: Optional[int] = None
+    chunk_order: int
+    rel_start: int
+    rel_end: int
+    content: str
+
+
+class ChunkListResponse(BaseModel):
+    total: int
+    items: list[ChunkItem]
+
+
+class EvidenceContextResponse(BaseModel):
+    doc_id: str
+    doc_name: str
+    doc_version: Optional[str] = None
+    effective_date: Optional[str] = None
+    ev_id: str
+    parent_id: str
+    section_title: Optional[str] = None
+    page_no: Optional[int] = None
+    parent_content: str
+    rel_start: int
+    rel_end: int
+    excerpt: str
+
+
+class VerifyStreamRequest(BaseModel):
+    user_input: str = Field(min_length=1)
+    selected_doc_ids: Optional[list[str]] = None
+    model_preset: Literal["balanced", "single"] = "balanced"
+    single_model_id: Optional[str] = None
+    pipeline_mode: Literal["b0_direct", "b1_naive", "b2_hybrid", "b3_decompose", "full"] = "full"
+    use_cache: bool = True
+    force_mode: Optional[Literal["question_verify", "claim_verify"]] = None
+
+    @model_validator(mode="after")
+    def _validate_single_model(self) -> "VerifyStreamRequest":
+        if self.model_preset == "single" and not self.single_model_id:
+            raise ValueError("single_model_id is required when model_preset='single'")
+        return self
+
+
+class RunSummaryItem(BaseModel):
+    run_id: str
+    user_input: str
+    status: str
+    overall_verdict: Optional[str] = None
+    summary_counts: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class CitationSnapshot(BaseModel):
+    cite_index: int
+    ev_id: str
+    doc_id: str
+    doc_name: str
+    doc_version: Optional[str] = None
+    effective_date: Optional[str] = None
+    section_title: Optional[str] = None
+    page_no: Optional[int] = None
+    excerpt: str
+    hard_audit_passed: bool = True
+    doc_deleted: bool = False
+
+
+class DocStanceItem(BaseModel):
+    doc_id: str
+    doc_name: str
+    doc_version: Optional[str] = None
+    effective_date: Optional[str] = None
+    stance: Literal["SUPPORTS", "REFUTES", "NEUTRAL"]
+    ev_id: str
+    cite_index: Optional[int] = None
+    section_title: Optional[str] = None
+    page_no: Optional[int] = None
+    excerpt: str
+    doc_deleted: bool = False
+
+
+class VerdictDetailItem(BaseModel):
+    item_id: str
+    seq_no: int
+    item_text: str
+    item_type: str
+    verdict: str
+    conflict_type: Optional[str] = None
+    conflict_point: Optional[str] = None
+    doc_stances: list[DocStanceItem] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class TraceDetailItem(BaseModel):
+    trace_id: str
+    step_index: int
+    node_name: str
+    sub_item_id: Optional[str] = None
+    round_no: int
+    started_offset_ms: int
+    duration_ms: int
+    rerank_top_score: Optional[float] = None
+    rewritten_query: Optional[str] = None
+    top_candidates: Optional[list[dict[str, Any]]] = None
+    payload: Optional[dict[str, Any]] = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+class RunDetailResponse(BaseModel):
+    run_id: str
+    user_input: str
+    routed_intent: Optional[str] = None
+    status: str
+    error_message: Optional[str] = None
+    selected_doc_ids: Optional[list[str]] = None
+    pipeline_mode: str
+    model_config_json: Optional[dict[str, Any]] = None
+    skipped_sentences: list[dict[str, Any]] = Field(default_factory=list)
+    final_answer: Optional[str] = None
+    citations: list[CitationSnapshot] = Field(default_factory=list)
+    overall_verdict: Optional[str] = None
+    audit_passed: Optional[bool] = None
+    revision_count: int = 0
+    summary_counts: dict[str, int] = Field(default_factory=dict)
+    total_latency_ms: Optional[int] = None
+    total_tokens: int = 0
+    estimated_cost_cny: float = 0.0
+    created_at: datetime
+    verdicts: list[VerdictDetailItem] = Field(default_factory=list)
+    traces: list[TraceDetailItem] = Field(default_factory=list)
+
+
+class CancelResponse(BaseModel):
+    run_id: str
+    status: str
+
+
+class ModelInfoItem(BaseModel):
+    id: str
+    provider: str
+    protocol: str
+    input_price_per_1m: float
+    output_price_per_1m: float
+    supports_json_mode: bool
+    description: str = ""
+
+
+class ModelsResponse(BaseModel):
+    models: list[ModelInfoItem]
+    presets: dict[str, dict[str, str]]
+
+
+class HealthResponse(BaseModel):
+    pg: str
+    chroma: str
+    bm25: str
+    gpu: str
+    embed_model: str
+    reranker_model: str
