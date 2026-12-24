@@ -1,0 +1,29 @@
+# Secrets & local environment
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local runtime & downloaded binaries/caches (kept off C:)
+runtime/
+data/models_cache/
+data/chroma/
+data/bm25/
+data/uploads/
+data/eval_outputs/
+
+# Frontend build artifacts & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

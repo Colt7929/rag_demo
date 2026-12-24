@@ -1,0 +1,53 @@
+# Declarative model catalog (OpenAI-compatible endpoints)
+# Prices are approximate CNY per 1M tokens for thesis cost estimation.
+
+models:
+  - id: qwen-turbo
+    provider: dashscope
+    protocol: openai_compatible
+    base_url_env: DASHSCOPE_BASE_URL
+    api_key_env: DASHSCOPE_API_KEY
+    input_price_per_1m: 0.30
+    output_price_per_1m: 0.60
+    supports_json_mode: true
+    description: 千问经济快模型（门控 / 查询改写）
+
+  - id: qwen-plus
+    provider: dashscope
+    protocol: openai_compatible
+    base_url_env: DASHSCOPE_BASE_URL
+    api_key_env: DASHSCOPE_API_KEY
+    input_price_per_1m: 0.80
+    output_price_per_1m: 2.00
+    supports_json_mode: true
+    description: 千问主力模型（核查 / 整合 / 对比）
+
+  - id: qwen-max
+    provider: dashscope
+    protocol: openai_compatible
+    base_url_env: DASHSCOPE_BASE_URL
+    api_key_env: DASHSCOPE_API_KEY
+    input_price_per_1m: 2.40
+    output_price_per_1m: 9.60
+    supports_json_mode: true
+    description: 千问高阶模型（独立裁判 / 复杂复核）
+
+  - id: deepseek-chat
+    provider: deepseek
+    protocol: openai_compatible
+    base_url_env: DEEPSEEK_BASE_URL
+    api_key_env: DEEPSEEK_API_KEY
+    input_price_per_1m: 2.00
+    output_price_per_1m: 8.00
+    supports_json_mode: true
+    description: DeepSeek 官方主力对话模型
+
+presets:
+  balanced:
+    intent_router: qwen-turbo
+    query_rewriter: qwen-turbo
+    decomposer: deepseek-chat
+    verifier: deepseek-chat
+    synthesizer: deepseek-chat
+    faithfulness_auditor: qwen-plus
+    ablation_direct: deepseek-chat
