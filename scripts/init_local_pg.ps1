@@ -10,22 +10,45 @@ $Drive = $SubstDrive.TrimEnd(":").ToUpper()
 if ($Drive -notmatch "^[A-Z]$") { throw "Invalid SubstDrive: $SubstDrive" }
 $DriveRoot = "${Drive}:"
 
+function Get-SubstTarget {
+    param([string]$DriveLetter)
+    if (-not ("DosDeviceHelper" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DosDeviceHelper {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string lpDeviceName, StringBuilder lpTargetPath, int ucchMax);
+}
+"@
+    }
+    $sb = New-Object System.Text.StringBuilder 4096
+    $res = [DosDeviceHelper]::QueryDosDeviceW($DriveLetter, $sb, $sb.Capacity)
+    if ($res -eq 0) { return $null }
+    return $sb.ToString()
+}
+
+function Normalize-Dir {
+    param([string]$PathValue)
+    return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\')
+}
+
 function Ensure-Subst {
-    $current = subst | Where-Object { $_ -like "$DriveRoot\:*" }
-    if ($current) {
-        if ($current -match "^$([regex]::Escape($DriveRoot))\\:\s*=>\s*(.+)$") {
-            $target = $Matches[1].Trim()
-            if ($target -ne $Runtime) {
-                throw "$DriveRoot is already mapped to '$target' (expected '$Runtime'). Pass -SubstDrive <free letter>."
-            }
+    param([switch]$CreateIfMissing = $true)
+    $expected = Normalize-Dir $Runtime
+    $dosTarget = Get-SubstTarget $DriveRoot
+    if ($dosTarget) {
+        if ($dosTarget.StartsWith("\??\")) {
+            $mapped = Normalize-Dir $dosTarget.Substring(4)
+            if ($mapped -ieq $expected) { return $true }
+            throw "$DriveRoot is already mapped to '$mapped' (expected '$expected'). Pass -SubstDrive <free letter>."
         }
-        return
+        throw "$DriveRoot is already in use by device '$dosTarget'. Pass -SubstDrive <free letter>."
     }
-    if (Test-Path "$DriveRoot\") {
-        throw "$DriveRoot is already in use by a filesystem drive. Pass -SubstDrive <free letter>."
-    }
+    if (-not $CreateIfMissing) { return $false }
     subst $DriveRoot $Runtime
     if ($LASTEXITCODE -ne 0) { throw "subst $DriveRoot '$Runtime' failed ($LASTEXITCODE)" }
+    return $true
 }
 
 function Invoke-Checked {
@@ -46,7 +69,8 @@ function Wait-PgReady {
     throw "PostgreSQL did not become ready on 127.0.0.1:5432 within 10s"
 }
 
-Ensure-Subst
+$shouldCreate = ($Action -in @("init", "start"))
+$mapped = Ensure-Subst -CreateIfMissing:$shouldCreate
 $PgBin = "$DriveRoot\pgsql\bin"
 $PgData = "$DriveRoot\pgdata"
 $PgLog = "$DriveRoot\pgdata.log"
@@ -80,14 +104,30 @@ if ($Action -eq "init") {
     }
     Write-Host "PostgreSQL initialized and running on 127.0.0.1:5432/evidence_verify (via $DriveRoot -> $Runtime)"
 } elseif ($Action -eq "start") {
-    Invoke-Checked $PgCtl @(
-        "-D", $PgData, "-l", $PgLog, "-o", "-p 5432 -c listen_addresses=127.0.0.1", "start"
-    ) "pg_ctl start"
+    & $PgCtl -D $PgData status | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-Checked $PgCtl @(
+            "-D", $PgData, "-l", $PgLog, "-o", "-p 5432 -c listen_addresses=127.0.0.1", "start"
+        ) "pg_ctl start"
+    }
     Wait-PgReady $PgIsReady
 } elseif ($Action -eq "stop") {
-    Invoke-Checked $PgCtl @("-D", $PgData, "stop") "pg_ctl stop"
+    if (-not $mapped) {
+        Write-Host "PostgreSQL drive $DriveRoot is not mapped; nothing to stop."
+        exit 0
+    }
+    if (Test-Path $PgData) {
+        & $PgCtl -D $PgData status | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Invoke-Checked $PgCtl @("-D", $PgData, "stop") "pg_ctl stop"
+        }
+    }
     subst $DriveRoot /d | Out-Null
 } elseif ($Action -eq "status") {
+    if (-not $mapped) {
+        Write-Host "PostgreSQL drive $DriveRoot is not mapped (stopped)."
+        exit 3
+    }
     & $PgCtl -D $PgData status
     exit $LASTEXITCODE
 }

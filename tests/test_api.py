@@ -54,10 +54,21 @@ def _blank_pdf_bytes() -> bytes:
 
 
 class _FakeGateway:
-    def __init__(self, delay_s: float = 0.0) -> None:
+    def __init__(
+        self,
+        delay_s: float = 0.0,
+        started_event: asyncio.Event | None = None,
+        gate_event: asyncio.Event | None = None,
+    ) -> None:
         self.delay_s = delay_s
+        self.started_event = started_event
+        self.gate_event = gate_event
 
     async def complete_json(self, role, rendered, schema, **_kwargs):
+        if self.started_event is not None:
+            self.started_event.set()
+        if self.gate_event is not None:
+            await self.gate_event.wait()
         if self.delay_s > 0:
             await asyncio.sleep(self.delay_s)
         if role == "intent_router":
@@ -85,7 +96,12 @@ class _FakeGateway:
         )
 
 
-def _make_test_app(tmp_path: Path, delay_s: float = 0.0):
+def _make_test_app(
+    tmp_path: Path,
+    delay_s: float = 0.0,
+    started_event: asyncio.Event | None = None,
+    gate_event: asyncio.Event | None = None,
+):
     engine = create_db_engine(f"sqlite:///{tmp_path / 'api.db'}")
     init_db(engine)
     sf = sessionmaker(bind=engine, expire_on_commit=False)
@@ -99,7 +115,7 @@ def _make_test_app(tmp_path: Path, delay_s: float = 0.0):
         collection_name=f"api_{safe_name}0",
     )
     retriever = HybridRetriever(store, sf)
-    gw = _FakeGateway(delay_s=delay_s)
+    gw = _FakeGateway(delay_s=delay_s, started_event=started_event, gate_event=gate_event)
     app = create_app(
         session_factory=sf, store=store, retriever=retriever, gateway=gw, init_on_startup=False
     )
@@ -220,7 +236,11 @@ async def test_upload_validation_chunks_and_doc_deleted(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_explicit_cancel_and_system_endpoints(tmp_path: Path) -> None:
-    engine, app, _store = _make_test_app(tmp_path, delay_s=0.8)
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    engine, app, _store = _make_test_app(
+        tmp_path, started_event=started, gate_event=gate
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         models_resp = await client.get("/api/models")
@@ -231,19 +251,29 @@ async def test_explicit_cancel_and_system_endpoints(tmp_path: Path) -> None:
         assert health_resp.status_code == 200
         assert health_resp.json()["pg"] == "ok"
 
-        run_id = None
-        async with client.stream(
-            "POST", "/api/verify/stream", json={"user_input": "测试取消。", "pipeline_mode": "full"}
-        ) as resp:
-            async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    run_id = json.loads(line[6:])["run_id"]
-                    break
-        assert run_id is not None
+        async def _consume_stream() -> list[str]:
+            lines: list[str] = []
+            async with client.stream(
+                "POST",
+                "/api/verify/stream",
+                json={"user_input": "测试取消。", "pipeline_mode": "full"},
+            ) as resp:
+                async for line in resp.aiter_lines():
+                    if line:
+                        lines.append(line)
+            return lines
+
+        stream_task = asyncio.create_task(_consume_stream())
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        runs = (await client.get("/api/runs")).json()
+        assert len(runs) == 1 and runs[0]["status"] == "RUNNING"
+        run_id = runs[0]["run_id"]
+
         cancel_resp = await client.post(f"/api/runs/{run_id}/cancel")
         assert cancel_resp.status_code == 200
         assert cancel_resp.json()["status"] == "CANCELLED"
-        await asyncio.sleep(0.05)
+        lines = await asyncio.wait_for(stream_task, timeout=5.0)
+        assert any("event: cancelled" == line for line in lines)
         detail = (await client.get(f"/api/runs/{run_id}")).json()
         assert detail["status"] == "CANCELLED"
     engine.dispose()

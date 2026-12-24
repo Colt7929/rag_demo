@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from typing import Any, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.core.gateway.model_gateway import ModelGateway
@@ -95,8 +96,16 @@ def _persist_run_final_sync(
                 existing.conflict_point = v.get("conflict_point")
                 existing.rationale = v.get("rationale", "")
 
-        for tr in traces:
-            session.add(ExecutionTrace(run_id=run_id, **tr))
+        if traces:
+            existing_steps = set(
+                session.execute(
+                    select(ExecutionTrace.step_index).where(ExecutionTrace.run_id == run_id)
+                ).scalars().all()
+            )
+            for tr in traces:
+                if tr["step_index"] not in existing_steps:
+                    session.add(ExecutionTrace(run_id=run_id, **tr))
+                    existing_steps.add(tr["step_index"])
         session.commit()
 
 
@@ -106,9 +115,19 @@ def _persist_traces_delta_sync(
     if sf is None or not traces:
         return
     with sf() as session:
+        existing_steps = set(
+            session.execute(
+                select(ExecutionTrace.step_index).where(ExecutionTrace.run_id == run_id)
+            ).scalars().all()
+        )
+        added = False
         for tr in traces:
-            session.add(ExecutionTrace(run_id=run_id, **tr))
-        session.commit()
+            if tr["step_index"] not in existing_steps:
+                session.add(ExecutionTrace(run_id=run_id, **tr))
+                existing_steps.add(tr["step_index"])
+                added = True
+        if added:
+            session.commit()
 
 
 def _persist_unit_verdict_sync(

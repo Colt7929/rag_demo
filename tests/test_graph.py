@@ -240,3 +240,55 @@ def test_hard_audit_overlap_threshold() -> None:
         alias_map,
     )
     assert short_ok is False and short_map["E1"] is False and short_issues
+
+
+@pytest.mark.asyncio
+async def test_flush_traces_failure_does_not_lose_or_duplicate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from src.core.orchestrator import service as svc
+    from src.storage.database import create_db_engine, init_db
+    from src.storage.models import ExecutionTrace, VerificationRun
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'trace.db'}")
+    init_db(engine)
+    sf = sessionmaker(bind=engine, expire_on_commit=False)
+
+    real_delta = svc._persist_traces_delta_sync
+    calls = {"n": 0}
+
+    def flaky_delta(s_factory, run_id, batch):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            real_delta(s_factory, run_id, batch[:1])
+            raise RuntimeError("simulated transient db error")
+        return real_delta(s_factory, run_id, batch)
+
+    monkeypatch.setattr(svc, "_persist_traces_delta_sync", flaky_delta)
+
+    def handler(role: str, _rendered):
+        if role == "intent_router":
+            return IntentOutput(intent="CHITCHAT", direct_reply="你好！")
+        raise AssertionError(f"Unexpected role: {role}")
+
+    with pytest.raises(RuntimeError, match="simulated transient db error"):
+        await run_verification_sync(
+            VerificationRequest(user_input="你好呀"),
+            gateway=FakeGateway(handler),
+            retriever=FakeRetriever(RetrievalResult()),
+            session_factory=sf,
+        )
+
+    assert calls["n"] >= 1
+    with sf() as s:
+        runs = s.execute(select(VerificationRun)).scalars().all()
+        assert len(runs) == 1 and runs[0].status == "FAILED"
+        traces = s.execute(
+            select(ExecutionTrace).where(ExecutionTrace.run_id == runs[0].run_id)
+        ).scalars().all()
+        step_indices = [t.step_index for t in traces]
+        assert len(step_indices) >= 1
+        assert len(step_indices) == len(set(step_indices))
+    engine.dispose()
