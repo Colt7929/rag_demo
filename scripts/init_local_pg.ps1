@@ -71,6 +71,17 @@ function Wait-PgReady {
 
 $shouldCreate = ($Action -in @("init", "start"))
 $mapped = Ensure-Subst -CreateIfMissing:$shouldCreate
+if (-not $mapped) {
+    if ($Action -eq "status") {
+        Write-Host "PostgreSQL drive $DriveRoot is not mapped (stopped)."
+        exit 3
+    }
+    if ($Action -eq "stop") {
+        Write-Host "PostgreSQL drive $DriveRoot is not mapped; nothing to stop."
+        exit 0
+    }
+    throw "Failed to map drive $DriveRoot to $Runtime"
+}
 $PgBin = "$DriveRoot\pgsql\bin"
 $PgData = "$DriveRoot\pgdata"
 $PgLog = "$DriveRoot\pgdata.log"

@@ -107,6 +107,10 @@ class TriStore:
         self._load_bm25_from_disk()
 
 
+    def _has_local_hf_snapshot(self, model_name: str) -> bool:
+        model_dir = self._models_cache_dir / f"models--{model_name.replace('/', '--')}"
+        return (model_dir / "refs" / "main").exists()
+
     def _resolve_device(self) -> str:
         if self._device == "cuda":
             import torch
@@ -122,10 +126,12 @@ class TriStore:
                     os.environ.setdefault("HF_HUB_CACHE", str(self._models_cache_dir))
                     self._models_cache_dir.mkdir(parents=True, exist_ok=True)
                     from sentence_transformers import SentenceTransformer
+                    local_only = self._has_local_hf_snapshot(self._embed_model_name)
                     self._embedder = SentenceTransformer(
                         self._embed_model_name,
                         device=self._resolve_device(),
                         cache_folder=str(self._models_cache_dir),
+                        local_files_only=local_only,
                     )
         return self._embedder
 
@@ -137,11 +143,15 @@ class TriStore:
                     os.environ.setdefault("HF_HOME", str(self._models_cache_dir))
                     os.environ.setdefault("HF_HUB_CACHE", str(self._models_cache_dir))
                     self._models_cache_dir.mkdir(parents=True, exist_ok=True)
+                    import torch
                     from sentence_transformers import CrossEncoder
+                    local_only = self._has_local_hf_snapshot(self._reranker_model_name)
                     self._reranker = CrossEncoder(
                         self._reranker_model_name,
                         device=self._resolve_device(),
                         cache_folder=str(self._models_cache_dir),
+                        local_files_only=local_only,
+                        activation_fn=torch.nn.Identity(),
                     )
         return self._reranker
 

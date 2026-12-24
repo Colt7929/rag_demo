@@ -268,7 +268,7 @@ async def test_flush_traces_failure_does_not_lose_or_duplicate(
 
     monkeypatch.setattr(svc, "_persist_traces_delta_sync", flaky_delta)
 
-    def handler(role: str, _rendered):
+    def handler(role: str, _rendered, _count: int):
         if role == "intent_router":
             return IntentOutput(intent="CHITCHAT", direct_reply="你好！")
         raise AssertionError(f"Unexpected role: {role}")
