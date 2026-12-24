@@ -29,6 +29,8 @@ interface UiState {
   setModelModalOpen: (open: boolean) => void;
 }
 
+let flashCounter = 0;
+
 const initialTier =
   typeof window !== "undefined" ? getViewportTier(window.innerWidth) : "wide";
 
@@ -52,7 +54,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({
       inspectorOpen: true,
       inspectorTab: "source",
-      inspectorTarget: { ...target, flashKey: Date.now() },
+      inspectorTarget: { ...target, flashKey: ++flashCounter },
       ...(shouldAutoCollapse
         ? { historyOpen: false, historyOpenBeforeInspector: true }
         : {}),

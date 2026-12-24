@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { CONFLICT_TYPE_LABEL, STANCE_LABEL } from "@/lib/verdict";
 
 interface ConflictCardProps {
+  verdict?: string | null;
   conflictType?: string | null;
   conflictPoint?: string | null;
   stances: DocStanceItem[];
@@ -18,6 +19,7 @@ function stanceTone(stance: DocStanceItem["stance"]) {
 }
 
 export function ConflictCard({
+  verdict,
   conflictType,
   conflictPoint,
   stances,
@@ -35,14 +37,26 @@ export function ConflictCard({
   const datedDocs = stances
     .filter((s) => Boolean(s.effective_date))
     .sort((a, b) => String(a.effective_date).localeCompare(String(b.effective_date)));
-  const showTimeline = datedDocs.length >= 2;
+  const isConflict =
+    verdict === "CONFLICTING" || Boolean(conflictType) || Boolean(conflictPoint);
+  const showTimeline = isConflict && datedDocs.length >= 2;
   const docA = stances[idxA] ?? stances[0];
   const docB = stances[idxB] ?? stances[1];
   const typeLabel = conflictType ? CONFLICT_TYPE_LABEL[conflictType] || conflictType : null;
-  const pair = [docA, docB].filter(Boolean) as DocStanceItem[];
+  const pair =
+    stances.length >= 2
+      ? ([docA, docB].filter(Boolean) as DocStanceItem[])
+      : ([docA].filter(Boolean) as DocStanceItem[]);
 
   return (
-    <div className="mt-3 rounded-[10px] border border-[#fcd34d] bg-[#fffbeb]/60 p-3.5">
+    <div
+      className={cn(
+        "mt-3 rounded-[10px] border p-3.5",
+        isConflict
+          ? "border-[#fcd34d] bg-[#fffbeb]/60"
+          : "border-[var(--color-border)] bg-[var(--color-subtle)]/50",
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {typeLabel && (
@@ -110,7 +124,7 @@ export function ConflictCard({
         </div>
       )}
 
-      <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
+      <div className={cn("mt-3 grid gap-2.5", pair.length >= 2 ? "sm:grid-cols-2" : "grid-cols-1")}>
         {pair.map((s, idx) => {
           const key = `${s.doc_id}-${s.ev_id}-${idx}`;
           const isOpen = Boolean(expanded[key]);

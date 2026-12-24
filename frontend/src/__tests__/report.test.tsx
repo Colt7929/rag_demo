@@ -6,6 +6,7 @@ import type { CitationSnapshot, DocStanceItem } from "@/api/types";
 import { ConflictCard } from "@/components/ConflictCard";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { ReportView } from "@/components/ReportView";
+import { TraceWaterfall } from "@/components/TraceWaterfall";
 import { useUiStore } from "@/stores/uiStore";
 
 const sampleCite: CitationSnapshot = {
@@ -23,11 +24,13 @@ const sampleCite: CitationSnapshot = {
 };
 
 afterEach(() => {
-  useUiStore.setState({
-    inspectorOpen: false,
-    inspectorTab: "source",
-    inspectorTarget: null,
-    historyOpenBeforeInspector: null,
+  act(() => {
+    useUiStore.setState({
+      inspectorOpen: false,
+      inspectorTab: "source",
+      inspectorTarget: null,
+      historyOpenBeforeInspector: null,
+    });
   });
   vi.restoreAllMocks();
 });
@@ -159,5 +162,67 @@ describe("ReportView, InspectorPanel & ConflictCard", () => {
     expect(screen.getByLabelText("选择文档 A")).toBeInTheDocument();
     expect(screen.getByLabelText("选择文档 B")).toBeInTheDocument();
     expect(screen.queryByTestId("conflict-timeline")).not.toBeInTheDocument();
+  });
+
+  it("maps real backend conflict types, avoids duplicating single stance, and shows HTTP 500 errors", async () => {
+    const { rerender } = render(
+      <ConflictCard
+        verdict="SUPPORTED"
+        conflictType="temporal_version"
+        conflictPoint="学分"
+        stances={[
+          { doc_id: "only", doc_name: "唯一文档", stance: "SUPPORTS", ev_id: "E1", excerpt: "仅一条", doc_deleted: false },
+        ]}
+        onInspectStance={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("版本演进")).toBeInTheDocument();
+    expect(screen.getAllByText("唯一文档")).toHaveLength(1);
+
+    rerender(
+      <LazyMotion features={domAnimation}>
+        <TraceWaterfall
+          traces={[
+            {
+              trace_id: "t1", step_index: 1, node_name: "retriever_r1", round_no: 1,
+              started_offset_ms: 0, duration_ms: 120, prompt_tokens: 0, completion_tokens: 0,
+            },
+            {
+              trace_id: "t2", step_index: 2, node_name: "retriever_r2", round_no: 2,
+              started_offset_ms: 120, duration_ms: 80, prompt_tokens: 10, completion_tokens: 5,
+            },
+            {
+              trace_id: "t3", step_index: 3, node_name: "synthesizer_revise", round_no: 1,
+              started_offset_ms: 200, duration_ms: 150, prompt_tokens: 50, completion_tokens: 20,
+            },
+          ]}
+        />
+      </LazyMotion>,
+    );
+    expect(screen.getAllByText(/混合检索 R1/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/补检 R2/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/定向修订/).length).toBeGreaterThanOrEqual(1);
+
+    vi.spyOn(apiClient, "GET").mockResolvedValueOnce({
+      data: undefined,
+      error: { message: "server error" },
+      response: new Response(null, { status: 500 }),
+    } as never);
+    act(() => {
+      useUiStore.getState().openCitation({
+        docId: "doc-500",
+        evId: "E500",
+        citeIndex: 1,
+        fallback: sampleCite,
+        docDeleted: false,
+      });
+    });
+    rerender(
+      <LazyMotion features={domAnimation}>
+        <InspectorPanel citations={[sampleCite]} traces={[]} />
+      </LazyMotion>,
+    );
+    expect(await screen.findByText("无法加载原文档上下文。")).toBeInTheDocument();
+    expect(screen.queryByTestId("snapshot-excerpt")).not.toBeInTheDocument();
   });
 });

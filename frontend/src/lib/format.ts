@@ -36,3 +36,10 @@ export function dayGroup(iso: string): "今天" | "昨天" | "更早" {
   if (t >= startYesterday) return "昨天";
   return "更早";
 }
+
+export function formatLocalDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace("T", " ");
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}

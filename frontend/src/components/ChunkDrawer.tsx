@@ -20,6 +20,7 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
   const [showParentBoundary, setShowParentBoundary] = React.useState(true);
   const [showEvBoundary, setShowEvBoundary] = React.useState(true);
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const reqSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(search.trim()), 200);
@@ -38,6 +39,7 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
   const loadPage = React.useCallback(
     async (offset: number, append: boolean) => {
       if (!doc) return;
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const { data } = await apiClient.GET("/api/documents/{doc_id}/chunks", {
@@ -46,11 +48,11 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
             query: { offset, limit: 100, ...(debouncedQ ? { q: debouncedQ } : {}) },
           },
         });
-        if (!data) return;
+        if (seq !== reqSeqRef.current || !data) return;
         setTotal(data.total);
         setItems((prev) => (append ? [...prev, ...data.items] : data.items));
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) setLoading(false);
       }
     },
     [doc, debouncedQ],
@@ -68,6 +70,10 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
     estimateSize: () => 116,
     overscan: 6,
   });
+
+  React.useEffect(() => {
+    virtualizer.measure();
+  }, [showParentBoundary, showEvBoundary, virtualizer]);
 
   if (!doc) return null;
 

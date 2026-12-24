@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
 import { Loader2, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient } from "@/api/client";
@@ -42,7 +42,8 @@ function RunRowIndicator({ item }: { item: RunSummaryItem }) {
 }
 
 export function HistorySidebar({ open }: { open: boolean }) {
-  const { id: activeRunId } = useParams();
+  const { pathname } = useLocation();
+  const activeRunId = matchPath("/runs/:id", pathname)?.params.id;
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchInput, setSearchInput] = React.useState("");
@@ -172,13 +173,22 @@ export function HistorySidebar({ open }: { open: boolean }) {
                         )}
                       </Link>
                       {confirming ? (
-                        <button
-                          type="button"
-                          onClick={() => delMutation.mutate(item.run_id)}
-                          className="shrink-0 rounded bg-[#be123c] px-1.5 py-0.5 text-[11px] text-white cursor-pointer"
-                        >
-                          确认
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmId(null)}
+                            className="rounded border border-[var(--color-border)] bg-white px-1.5 py-0.5 text-[11px] text-[var(--color-text-secondary)] hover:text-[var(--color-text)] cursor-pointer"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => delMutation.mutate(item.run_id)}
+                            className="rounded bg-[#be123c] px-1.5 py-0.5 text-[11px] text-white cursor-pointer"
+                          >
+                            确认
+                          </button>
+                        </div>
                       ) : (
                         <button
                           type="button"

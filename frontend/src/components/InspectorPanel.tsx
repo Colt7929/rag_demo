@@ -61,23 +61,27 @@ export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
       })
       .then(({ data, response }) => {
         if (cancelled) return;
-        if (response.status === 404 || !data) {
+        if (response.status === 404) {
           setCtx(null);
           setDeletedFallback(true);
-          if (response.status !== 404) {
-            setErrorMsg("无法加载原文档上下文。");
-          }
+          setLoading(false);
+          return;
+        }
+        if (!data) {
+          setCtx(null);
+          setDeletedFallback(false);
+          setErrorMsg("无法加载原文档上下文。");
+          setLoading(false);
           return;
         }
         setCtx(data);
+        setLoading(false);
       })
       .catch(() => {
         if (cancelled) return;
         setCtx(null);
         setErrorMsg("网络错误，无法获取原文上下文。");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        setLoading(false);
       });
     return () => {
       cancelled = true;

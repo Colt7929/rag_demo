@@ -160,6 +160,21 @@ body,
   animation: ev-highlight-flash 900ms var(--ease-out) both;
 }
 
+/* Motion #3: Popover / tooltip / citation card enter */
+@keyframes ev-pop-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.ev-pop-enter {
+  animation: ev-pop-enter 160ms var(--ease-out-strong) both;
+}
+
 /* Motion #12: Page enter & spinner */
 @keyframes ev-fade-in {
   from {
@@ -191,6 +206,7 @@ body,
     background-color: var(--color-hl-end);
   }
   .ev-page-enter,
+  .ev-pop-enter,
   .ev-spin {
     animation: none !important;
   }

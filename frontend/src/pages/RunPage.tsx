@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router-dom";
 import { AlertTriangle, ChevronDown, ChevronUp, Cpu, Square } from "lucide-react";
 import type { CitationSnapshot, DocStanceItem } from "@/api/types";
@@ -23,27 +24,40 @@ const AUDIT_LABEL: Record<string, string> = {
 export function RunPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const store = useVerifyStore();
-  const { inspectorTarget, openCitation, openTraceTab, setModelModalOpen } = useUiStore();
+  const { inspectorTarget, openCitation, openTraceTab, closeInspector, setModelModalOpen } =
+    useUiStore();
   const [expandPrompt, setExpandPrompt] = React.useState(false);
   const [elapsedMs, setElapsedMs] = React.useState(0);
 
   React.useEffect(() => {
     if (!id) return;
-    if (store.runId !== id || store.status === "IDLE") {
-      void store.loadRun(id).then(() => {
-        const cur = useVerifyStore.getState();
-        if (cur.runId === id && cur.status === "RUNNING" && !cur.sseConnected) {
-          cur.resumePolling(id);
+    const cur = useVerifyStore.getState();
+    if (cur.runId !== id || cur.status === "IDLE") {
+      closeInspector();
+      if (cur.sseConnected && cur.runId && cur.runId !== id) {
+        cur.abortActiveStream();
+      }
+      void cur.loadRun(id).then(() => {
+        const after = useVerifyStore.getState();
+        if (after.runId === id && after.status === "RUNNING" && !after.sseConnected) {
+          after.resumePolling(id);
         }
       });
-    } else if (store.status === "RUNNING" && !store.sseConnected && !store.pollingActive) {
-      store.resumePolling(id);
+    } else if (cur.status === "RUNNING" && !cur.sseConnected && !cur.pollingActive) {
+      cur.resumePolling(id);
     }
     return () => {
       useVerifyStore.getState().stopPolling();
     };
-  }, [id]);
+  }, [id, closeInspector]);
+
+  React.useEffect(() => {
+    if (store.status === "COMPLETED" || store.status === "CANCELLED" || store.status === "FAILED") {
+      void qc.invalidateQueries({ queryKey: ["runs"] });
+    }
+  }, [store.status, qc]);
 
   React.useEffect(() => {
     if (store.status !== "RUNNING" && store.status !== "STARTING") return;
@@ -165,7 +179,7 @@ export function RunPage() {
               </blockquote>
             )}
 
-            {!isChitchat && (isRunning || store.status === "CANCELLED") && (
+            {(isRunning || store.status === "CANCELLED") && (
               <StageProgress
                 status={store.status}
                 routedIntent={store.routedIntent}
@@ -228,12 +242,33 @@ export function RunPage() {
             )}
 
             {store.status === "FAILED" && (
-              <div className="rounded-[10px] border border-[#fecdd3] bg-[#fff1f2] p-4 text-[13px] text-[#be123c] space-y-2">
-                <p className="font-semibold">核查失败：{store.errorCode || "ERROR"}</p>
-                <p>{store.errorMessage || "上游服务异常，请重试或切换模型。"}</p>
-                <Button variant="secondary" size="sm" onClick={() => navigate("/verify")}>
-                  返回新建核查 / 切换模型
-                </Button>
+              <div className="space-y-4">
+                <div className="rounded-[10px] border border-[#fecdd3] bg-[#fff1f2] p-4 text-[13px] text-[#be123c] space-y-2">
+                  <p className="font-semibold">核查失败：{store.errorCode || "ERROR"}</p>
+                  <p>{store.errorMessage || "上游服务异常，请重试或切换模型。"}</p>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {store.retryable && store.lastRequest && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() =>
+                          void store.startRun(store.lastRequest!, (newId) => {
+                            void qc.invalidateQueries({ queryKey: ["runs"] });
+                            navigate(`/runs/${newId}`);
+                          })
+                        }
+                      >
+                        重试
+                      </Button>
+                    )}
+                    <Button variant="secondary" size="sm" onClick={() => navigate("/verify")}>
+                      返回新建核查 / 切换模型
+                    </Button>
+                  </div>
+                </div>
+                {store.units.length > 0 && (
+                  <UnitList units={store.units} skippedSentences={store.skippedSentences} />
+                )}
               </div>
             )}
           </div>

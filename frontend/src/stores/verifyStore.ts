@@ -54,11 +54,13 @@ export interface VerifyStoreState {
   retryable: boolean;
   pollingActive: boolean;
   sseConnected: boolean;
+  lastRequest: VerifyStreamRequest | null;
   applySseEvent: (eventName: string, rawData: string, onCreated?: (runId: string) => void) => void;
   flushPendingEvents: () => void;
   startRun: (req: VerifyStreamRequest, onCreated?: (runId: string) => void) => Promise<void>;
   cancelRun: () => Promise<void>;
-  loadRun: (runId: string) => Promise<void>;
+  abortActiveStream: () => void;
+  loadRun: (runId: string, opts?: { silent?: boolean }) => Promise<void>;
   resumePolling: (runId: string) => void;
   stopPolling: () => void;
   reset: () => void;
@@ -98,11 +100,13 @@ const initialData = {
   retryable: false,
   pollingActive: false,
   sseConnected: false,
+  lastRequest: null as VerifyStreamRequest | null,
 };
 
 let abortCtrl: AbortController | null = null;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let rafId: number | null = null;
+let loadRunSeq = 0;
 let pendingQueue: Array<{ event: string; payload: Record<string, unknown>; onCreated?: (id: string) => void }> = [];
 
 function mapDetailToPatch(detail: RunDetailResponse): Partial<VerifyStoreState> {
@@ -337,6 +341,7 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
   },
 
   startRun: async (req, onCreated) => {
+    loadRunSeq++;
     get().stopPolling();
     abortCtrl?.abort();
     pendingQueue = [];
@@ -344,6 +349,7 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
     set({
       ...initialData,
       status: "STARTING",
+      lastRequest: req,
       userInput: req.user_input,
       selectedDocIds: req.selected_doc_ids ?? null,
       modelPreset: req.model_preset ?? "balanced",
@@ -388,14 +394,23 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
         if (done) break;
         parser.feed(decoder.decode(value, { stream: true }));
       }
+      const tail = decoder.decode();
+      if (tail) parser.feed(tail);
       get().flushPendingEvents();
       set({ sseConnected: false });
       const st = get();
       if (st.status === "COMPLETED" && st.runId) {
         // Hydrate traces and backfilled doc_stances[].cite_index silently.
-        void get().loadRun(st.runId);
+        void get().loadRun(st.runId, { silent: true });
       } else if (st.status === "RUNNING" && st.runId) {
         get().resumePolling(st.runId);
+      } else if (st.status === "STARTING") {
+        set({
+          status: "FAILED",
+          errorCode: "STREAM_ENDED_EARLY",
+          errorMessage: "核查连接提前断开，请重试。",
+          retryable: true,
+        });
       }
     } catch (err) {
       if ((err as Error)?.name === "AbortError") {
@@ -428,11 +443,26 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
     set({ status: "CANCELLED", auditStage: null, sseConnected: false });
   },
 
-  loadRun: async (runId) => {
+  abortActiveStream: () => {
+    abortCtrl?.abort();
+    abortCtrl = null;
+    pendingQueue = [];
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    set({ sseConnected: false });
+  },
+
+  loadRun: async (runId, opts) => {
+    const seq = ++loadRunSeq;
+    const silent = Boolean(opts?.silent);
     const { data, error, response } = await apiClient.GET("/api/runs/{run_id}", {
       params: { path: { run_id: runId } },
     });
+    if (seq !== loadRunSeq) return;
     if (error || !data) {
+      if (silent) return;
       set({
         status: "FAILED",
         errorCode: response.status === 404 ? "RUN_NOT_FOUND" : `HTTP_${response.status}`,
@@ -440,7 +470,32 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
       });
       return;
     }
-    set(mapDetailToPatch(data));
+    const patch = mapDetailToPatch(data);
+    if (silent) {
+      const prev = get();
+      if (prev.runId !== runId) return;
+      const prevById = new Map(prev.units.map((u) => [u.item_id, u]));
+      const mergedUnits = (patch.units || []).map((u) => {
+        const old = prevById.get(u.item_id);
+        return old
+          ? {
+              ...u,
+              original_query: old.original_query,
+              rewritten_query: old.rewritten_query,
+              rerank_top_score: old.rerank_top_score,
+              duration_ms: old.duration_ms,
+            }
+          : u;
+      });
+      set({
+        ...patch,
+        units: mergedUnits,
+        stepCount: patch.stepCount || prev.stepCount,
+        llmCallCount: patch.llmCallCount || prev.llmCallCount,
+      });
+      return;
+    }
+    set(patch);
   },
 
   resumePolling: (runId) => {
@@ -473,8 +528,10 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
   },
 
   reset: () => {
+    loadRunSeq++;
     clearTimers();
     abortCtrl?.abort();
+    abortCtrl = null;
     pendingQueue = [];
     set({ ...initialData });
   },

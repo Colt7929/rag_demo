@@ -2,7 +2,7 @@ import * as React from "react";
 import { m } from "motion/react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, ChevronRight, ListTree } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, ListTree } from "lucide-react";
 import type { CitationSnapshot, DocStanceItem, LiveUnitState } from "@/api/types";
 import { formatCost, formatDuration } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -60,6 +60,39 @@ function transformChildren(
   });
 }
 
+interface CiteCtxValue {
+  citeMap: Map<number, CitationSnapshot>;
+  activeCiteIndex: number | null;
+  onOpenCite: (c: CitationSnapshot) => void;
+}
+const CiteCtx = React.createContext<CiteCtxValue | null>(null);
+
+function makeMdTag<K extends "p" | "li" | "td" | "th" | "blockquote" | "strong" | "em" | "h1" | "h2" | "h3" | "h4">(Tag: K) {
+  const Comp = ({ children }: { children?: React.ReactNode }) => {
+    const ctx = React.useContext(CiteCtx);
+    const content = ctx
+      ? transformChildren(children, ctx.citeMap, ctx.activeCiteIndex, ctx.onOpenCite)
+      : children;
+    return React.createElement(Tag, null, content);
+  };
+  Comp.displayName = `Md_${Tag}`;
+  return Comp;
+}
+
+const MD_COMPONENTS = {
+  p: makeMdTag("p"),
+  li: makeMdTag("li"),
+  td: makeMdTag("td"),
+  th: makeMdTag("th"),
+  blockquote: makeMdTag("blockquote"),
+  strong: makeMdTag("strong"),
+  em: makeMdTag("em"),
+  h1: makeMdTag("h1"),
+  h2: makeMdTag("h2"),
+  h3: makeMdTag("h3"),
+  h4: makeMdTag("h4"),
+};
+
 const AnswerMarkdown = React.memo(function AnswerMarkdown({
   content,
   citations,
@@ -72,33 +105,24 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
   onOpenCite: (c: CitationSnapshot) => void;
 }) {
   const citeMap = React.useMemo(() => {
-    const m = new Map<number, CitationSnapshot>();
-    for (const c of citations) m.set(c.cite_index, c);
-    return m;
+    const map = new Map<number, CitationSnapshot>();
+    for (const c of citations) map.set(c.cite_index, c);
+    return map;
   }, [citations]);
 
-  const wrap = (Tag: "p" | "li" | "td" | "th" | "blockquote" | "strong" | "em") =>
-    ({ children }: { children?: React.ReactNode }) => (
-      <Tag>{transformChildren(children, citeMap, activeCiteIndex, onOpenCite)}</Tag>
-    );
+  const ctxVal = React.useMemo(
+    () => ({ citeMap, activeCiteIndex, onOpenCite }),
+    [citeMap, activeCiteIndex, onOpenCite],
+  );
 
   return (
-    <div className="space-y-3 text-[16px] leading-[28px] text-[var(--color-text)] [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_h2]:mt-4 [&_h2]:text-[17px] [&_h2]:font-semibold [&_h3]:mt-3 [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--color-border)] [&_th]:bg-[var(--color-subtle)] [&_th]:px-2 [&_th]:py-1 [&_td]:border [&_td]:border-[var(--color-border)] [&_td]:px-2 [&_td]:py-1">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          p: wrap("p"),
-          li: wrap("li"),
-          td: wrap("td"),
-          th: wrap("th"),
-          blockquote: wrap("blockquote"),
-          strong: wrap("strong"),
-          em: wrap("em"),
-        }}
-      >
-        {content}
-      </ReactMarkdown>
-    </div>
+    <CiteCtx.Provider value={ctxVal}>
+      <div className="space-y-3 text-[16px] leading-[28px] text-[var(--color-text)] [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_h2]:mt-4 [&_h2]:text-[17px] [&_h2]:font-semibold [&_h3]:mt-3 [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--color-border)] [&_th]:bg-[var(--color-subtle)] [&_th]:px-2 [&_th]:py-1 [&_td]:border [&_td]:border-[var(--color-border)] [&_td]:px-2 [&_td]:py-1">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+          {content}
+        </ReactMarkdown>
+      </div>
+    </CiteCtx.Provider>
   );
 });
 
@@ -173,29 +197,40 @@ export function ReportView(props: ReportViewProps) {
               </span>
             )}
           </div>
-          <span className="inline-flex items-center gap-1 text-[12px] text-[var(--color-text-secondary)] tabular-nums">
-            <Check className="h-3.5 w-3.5 text-[#047857]" aria-hidden="true" />
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 text-[12px] tabular-nums",
+              auditPassed === false ? "text-[#b45309]" : "text-[var(--color-text-secondary)]",
+            )}
+          >
+            {auditPassed === false ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-[#b45309]" aria-hidden="true" />
+            ) : (
+              <Check className="h-3.5 w-3.5 text-[#047857]" aria-hidden="true" />
+            )}
             {auditPassed === false ? "引用校验存在告警" : "引用校验通过"} · {revisionCount} 次修订
           </span>
         </div>
 
         {segTotal > 0 && (
           <div className="mt-3 space-y-1.5">
-            <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--color-subtle)] origin-left">
+            <m.div
+              initial={{ scaleX: 0 }}
+              animate={{ scaleX: 1 }}
+              transition={{ duration: 0.42, ease: [0.23, 1, 0.32, 1] }}
+              className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--color-subtle)] origin-left"
+            >
               {SEG_ORDER.filter((s) => (summaryCounts[s.key] || 0) > 0).map((s) => (
-                <m.div
+                <div
                   key={s.key}
-                  initial={{ scaleX: 0 }}
-                  animate={{ scaleX: 1 }}
-                  transition={{ duration: 0.42, ease: [0.23, 1, 0.32, 1] }}
-                  className="h-full origin-left"
+                  className="h-full"
                   style={{
                     width: `${((summaryCounts[s.key] || 0) / segTotal) * 100}%`,
                     backgroundColor: s.color,
                   }}
                 />
               ))}
-            </div>
+            </m.div>
             <p className="text-[12px] text-[var(--color-text-secondary)] tabular-nums">
               {SEG_ORDER.filter((s) => (summaryCounts[s.key] || 0) > 0)
                 .map((s) => `${summaryCounts[s.key]} ${s.label}`)
@@ -261,6 +296,7 @@ export function ReportView(props: ReportViewProps) {
                     )}
                     {hasStances && (
                       <ConflictCard
+                        verdict={u.verdict}
                         conflictType={u.conflict_type}
                         conflictPoint={u.conflict_point}
                         stances={u.doc_stances!}

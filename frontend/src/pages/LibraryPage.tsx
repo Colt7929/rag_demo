@@ -6,6 +6,7 @@ import { Eye, Loader2, Search, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, extractApiError } from "@/api/client";
 import type { DocumentItem } from "@/api/types";
+import { formatLocalDateTime } from "@/lib/format";
 import { ChunkDrawer } from "@/components/ChunkDrawer";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -23,6 +24,7 @@ export function LibraryPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = React.useRef(0);
   const [dragging, setDragging] = React.useState(false);
   const [pending, setPending] = React.useState<PendingFile[]>([]);
   const [uploading, setUploading] = React.useState(false);
@@ -51,7 +53,28 @@ export function LibraryPage() {
     },
   });
 
-  const activeDoc = docId ? docs.find((d) => d.doc_id === docId) ?? null : null;
+  const activeDoc = React.useMemo(() => {
+    if (!docId) return null;
+    const hit = docs.find((d) => d.doc_id === docId);
+    if (hit) return hit;
+    const all = qc.getQueryData<DocumentItem[]>(["documents", "", "created_at_desc", ""]);
+    const fromCache = all?.find((d) => d.doc_id === docId);
+    if (fromCache) return fromCache;
+    return {
+      doc_id: docId,
+      doc_seq: 0,
+      filename: docId.slice(0, 8),
+      file_type: "",
+      status: "READY",
+      index_stage: null,
+      index_progress: 100,
+      error_message: null,
+      parent_count: 0,
+      evidence_count: 0,
+      char_count: 0,
+      created_at: "",
+    } as DocumentItem;
+  }, [docId, docs, qc]);
 
   const queueFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -116,15 +139,21 @@ export function LibraryPage() {
     <TooltipProvider delayDuration={150}>
       <div
         className="relative flex h-full w-full flex-col overflow-hidden ev-page-enter"
-        onDragOver={(e) => {
+        onDragEnter={(e) => {
           e.preventDefault();
+          dragDepthRef.current += 1;
           setDragging(true);
         }}
-        onDragLeave={(e) => {
-          if (e.currentTarget === e.target) setDragging(false);
+        onDragOver={(e) => {
+          e.preventDefault();
+        }}
+        onDragLeave={() => {
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) setDragging(false);
         }}
         onDrop={(e) => {
           e.preventDefault();
+          dragDepthRef.current = 0;
           setDragging(false);
           queueFiles(e.dataTransfer.files);
         }}
@@ -276,7 +305,7 @@ export function LibraryPage() {
                         {d.char_count.toLocaleString()}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums text-[var(--color-text-muted)]">
-                        {d.created_at.slice(0, 16).replace("T", " ")}
+                        {formatLocalDateTime(d.created_at)}
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
                         <Button

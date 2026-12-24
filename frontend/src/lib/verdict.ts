@@ -76,6 +76,9 @@ export function getVerdictMeta(v?: string | null): VerdictMeta {
 }
 
 export const CONFLICT_TYPE_LABEL: Record<string, string> = {
+  temporal_version: "版本演进",
+  numeric_scope: "数值/范围差异",
+  factual_opposite: "事实对立",
   version_evolution: "版本演进",
   scope_difference: "适用范围差异",
   direct_contradiction: "直接矛盾",

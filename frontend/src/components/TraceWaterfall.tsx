@@ -5,11 +5,14 @@ import { formatDuration } from "@/lib/format";
 const NODE_LABEL: Record<string, string> = {
   intent_router: "意图门控",
   decomposer: "任务拆解",
+  retriever_r1: "混合检索 R1",
   retrieve_r1: "混合检索 R1",
   query_rewriter: "CRAG 改写",
+  retriever_r2: "补检 R2",
   retrieve_r2: "补检 R2",
   verifier: "逐项核查",
   synthesizer: "结论整合",
+  synthesizer_revise: "定向修订",
   hard_audit: "引用硬校验",
   faithfulness_auditor: "忠实度复核",
   reviser: "定向修订",
@@ -19,14 +22,18 @@ const NODE_LABEL: Record<string, string> = {
 const NODE_COLOR: Record<string, string> = {
   intent_router: "#64748b",
   decomposer: "#6366f1",
+  retriever_r1: "#0284c7",
   retrieve_r1: "#0284c7",
   query_rewriter: "#d97706",
+  retriever_r2: "#0ea5e9",
   retrieve_r2: "#0ea5e9",
   verifier: "#4f46e5",
   synthesizer: "#047857",
+  synthesizer_revise: "#be123c",
   hard_audit: "#0d9488",
   faithfulness_auditor: "#7c3aed",
   reviser: "#be123c",
+  ablation_direct: "#475569",
 };
 
 export function TraceWaterfall({ traces }: { traces: TraceDetailItem[] }) {
@@ -62,7 +69,7 @@ export function TraceWaterfall({ traces }: { traces: TraceDetailItem[] }) {
             const color = NODE_COLOR[t.node_name] || "#4f46e5";
             return (
               <div key={`wf-${t.trace_id}`} className="flex items-center gap-2">
-                <span className="w-24 shrink-0 truncate text-[12px] text-[var(--color-text-secondary)]">
+                <span className="w-28 shrink-0 truncate text-[12px] text-[var(--color-text-secondary)]">
                   {NODE_LABEL[t.node_name] || t.node_name}
                   {t.sub_item_id ? ` · ${t.sub_item_id.slice(-3)}` : ""}
                 </span>

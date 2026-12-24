@@ -159,4 +159,78 @@ describe("verifyStore POST SSE & polling recovery", () => {
     expect(useVerifyStore.getState().status).toBe("COMPLETED");
     expect(useVerifyStore.getState().pollingActive).toBe(false);
   });
+
+  it("preserves live unit metadata on silent post-complete hydration and ignores failed hydration", async () => {
+    const s = useVerifyStore.getState();
+    const e1 = env("run_created", "run-hy", { run_id: "run-hy", status: "RUNNING" }, 1);
+    const e2 = env("decomposed", "run-hy", {
+      units: [{ item_id: "u1", seq_no: 1, item_text: "学分", item_type: "claim" }],
+      skipped_sentences: [],
+    }, 2);
+    const e3 = env("unit_status", "run-hy", {
+      item_id: "u1",
+      stage: "rewriting_r2",
+      original_query: "学分",
+      rewritten_query: "总学分 2024",
+      rerank_top_score: 0.55,
+    }, 3);
+    const e4 = env("unit_verified", "run-hy", {
+      item_id: "u1",
+      verdict: "SUPPORTED",
+      rationale: "一致",
+      duration_ms: 410,
+    }, 4);
+    const e5 = env("completed", "run-hy", {
+      status: "COMPLETED",
+      overall_verdict: "SUPPORTED",
+      final_answer: "确认[[cite:1]]",
+      citations: [],
+      audit_passed: true,
+      revision_count: 0,
+      summary_counts: { SUPPORTED: 1 },
+      total_latency_ms: 800,
+      total_tokens: 90,
+      estimated_cost_cny: 0.001,
+      step_count: 4,
+      llm_call_count: 2,
+    }, 5);
+    for (const ev of [e1, e2, e3, e4, e5]) s.applySseEvent(ev.event, ev.raw);
+    s.flushPendingEvents();
+
+    vi.spyOn(apiClient, "GET").mockResolvedValueOnce({
+      data: {
+        run_id: "run-hy",
+        user_input: "学分",
+        status: "COMPLETED",
+        pipeline_mode: "full",
+        overall_verdict: "SUPPORTED",
+        final_answer: "确认[[cite:1]]",
+        skipped_sentences: [],
+        citations: [],
+        revision_count: 0,
+        summary_counts: { SUPPORTED: 1 },
+        total_tokens: 90,
+        estimated_cost_cny: 0.001,
+        created_at: new Date().toISOString(),
+        verdicts: [{
+          item_id: "u1", seq_no: 1, item_text: "学分", item_type: "claim",
+          verdict: "SUPPORTED", doc_stances: [], rationale: "一致",
+        }],
+        traces: [],
+      },
+      response: new Response(null, { status: 200 }),
+    } as never);
+    await useVerifyStore.getState().loadRun("run-hy", { silent: true });
+    expect(useVerifyStore.getState().units[0].rewritten_query).toBe("总学分 2024");
+    expect(useVerifyStore.getState().units[0].duration_ms).toBe(410);
+    expect(useVerifyStore.getState().stepCount).toBe(4);
+
+    vi.spyOn(apiClient, "GET").mockResolvedValueOnce({
+      data: undefined,
+      error: { message: "boom" },
+      response: new Response(null, { status: 500 }),
+    } as never);
+    await useVerifyStore.getState().loadRun("run-hy", { silent: true });
+    expect(useVerifyStore.getState().status).toBe("COMPLETED");
+  });
 });
