@@ -111,9 +111,16 @@ if ($Action -eq "init") {
     if ($exists -ne "1") {
         Invoke-Checked (Join-Path $PgBin "createdb.exe") @(
             "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-E", "UTF8", "evidence_verify"
-        ) "createdb"
+        ) "createdb evidence_verify"
     }
-    Write-Host "PostgreSQL initialized and running on 127.0.0.1:5432/evidence_verify (via $DriveRoot -> $Runtime)"
+    $testExists = (& $Psql -h 127.0.0.1 -p 5432 -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='evidence_verify_test';" | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "psql test db check failed with exit code $LASTEXITCODE" }
+    if ($testExists -ne "1") {
+        Invoke-Checked (Join-Path $PgBin "createdb.exe") @(
+            "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-E", "UTF8", "evidence_verify_test"
+        ) "createdb evidence_verify_test"
+    }
+    Write-Host "PostgreSQL initialized and running on 127.0.0.1:5432 (evidence_verify + evidence_verify_test)"
 } elseif ($Action -eq "start") {
     & $PgCtl -D $PgData status | Out-Null
     if ($LASTEXITCODE -ne 0) {
