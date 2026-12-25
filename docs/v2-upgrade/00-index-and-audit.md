@@ -17,6 +17,15 @@
 2. **单轮清爽对话态**：默认仅展示顶部 1 行 `ThinkingAccordion` 折叠芯片 + 结构化 Markdown 回答 + 3 个追问建议气泡；子项裁决、冲突对比卡、耗时与 Token 指标收进折叠详情与右侧审阅面板。
 3. **单一可折叠左侧栏**：取消 `56px` 独立左轨，合并为 `260px` 统一左侧栏；收起及 `<1280px` 时在主区左上角保留 `[展开侧栏]` 与 `[+ 新对话]`，窄屏以带遮罩抽屉滑出。
 
+## 2.5 现代成熟智能体架构对标与论文映射
+
+| 架构维度 | 对标参考 | 本项目取舍与理由 |
+| :--- | :--- | :--- |
+| **知识边界** | NotebookLM / Perplexity Spaces | 采用 `Project → Documents` 封闭世界隔离 + 句级偏移高亮；拒绝联网检索漂移 |
+| **多轮防污染** | Choi et al. (2021) Decontextualization + Meta CoVe | **非对称上下文**：仅向环节 1–2 传前序**结构化已核查命题**消解代词；环节 3–5 零历史隔离，阻断幻觉累积（Memory Poisoning） |
+| **状态持久化** | 应用层关系表 vs LangGraph `PostgresSaver` | 本流程无中途 `interrupt` 人工暂停，采用规范化 9 表持久化；**拒绝** `PostgresSaver`（会引入 3 张不透明二进制表且裁剪状态会破坏 UI 历史） |
+| **流式协议** | AG-UI / Vercel AI SDK `reasoning` vs `text` 分离 | POST SSE 将推理过程收敛至可折叠 `ThinkingAccordion`，与最终回答及追问解耦 |
+
 ## 3. 浏览器实测与源码审计问题清单（11 项）
 
 | # | 问题 | 精确源码定位 |
@@ -43,9 +52,9 @@
 | 4 | **新轮次清空历史状态**（`verifyStore.ts:349-360`） | 现行 `startRun()` 以 `...initialData` 重置整个 Store，直接复用会抹掉上一轮对话 | 重构为 `sessionMeta + turns[]` 追加式流式更新，保留 `loadRun(runId)` 兼容单轮跳转 |
 | 5 | **项目动态范围 vs 历史快照** | 用户往项目补传新文档后，若仅存固定 `selected_doc_ids` 新轮次查不到新文档；若不留快照则历史不可复现 | 会话存 `project_id` + 可选子集（`null` 表示项目内全部就绪文档）；每轮 `VerificationRun` 固化当轮解析后的 `selected_doc_ids` |
 | 6 | **元数据 `PATCH` 与索引/缓存一致性**（`store.py`、`model_gateway.py`） | 担忧修改版本/生效日期需重建向量或污染缓存 | Chroma/BM25 仅存 `doc_id`，元数据由 PG 实时关联；改版本号会改变提示词从而自动切换 SHA-256 `LLMCache` 键，无需重建索引 |
-| 7 | **PG 存量表缺列与单测断言冲突**（`database.py:72`、`test_storage.py:32`） | `create_all` 不给旧表加列；现有测试断言精确 7 张表 | `init_db()` 按 `inspect(engine).get_columns()` 幂等执行 `ALTER TABLE ADD COLUMN` 并回填孤立记录；更新 `test_storage.py` 为 9 表断言并补迁移单测 |
+| 7 | **三存储原子初始化隐患**（`database.py:72`、`test_storage.py:32`） | 仅重置 PG 而不清空 `data/chroma` 与 `bm25_index.json` 会残留幽灵向量；旧测试断言精确 7 张表 | 本地直接初始化：提供 `scripts/reset_local_stores.py` 同步重置 PG 9 表 + Chroma + BM25；更新 `test_storage.py` 为 9 表断言 |
 | 8 | **离线 80 条评测兼容性**（`plan-03` Tasks 13–15） | 强制非空 `session_id` 会污染历史列表；新输出字段干扰引用校验 | `VerificationRun.session_id` 保持可空（离线直调不建空会话）；`suggested_questions` 独立字段且不含 `[En]`，不影响 `hard_audit_quotes` |
-| 9 | **审计术语反向污染正文**（`graph.py:540-600`） | `synthesizer` 收到 `I01`/`SUPPORTED` 及修订反馈后抄进正文 | 输入改传中文标签并去掉 `item_id`；`helpers.py` 新增 `sanitize_answer_markdown()` 正则兜底剥离残余内部标识 |
+| 9 | **审计术语反向污染正文**（`graph.py:540-600`） | `synthesizer` 收到 `I01`/`SUPPORTED` 抄进正文；若用正则盲删大写英文会误伤计算机专业术语 | **输入端符号隔离**：模板去掉 `item_id` 与英文枚举，改传 `子项 1..k` + 中文裁决；`sanitize_answer_markdown()` 仅剥离固定标题前缀 |
 | 10 | **Windows 文件句柄与多进程锁** | 双进程同时写入 `data/chroma` 或 `bm25.json` 会损坏索引 | 单测强制走独立 `evidence_verify_test` 与临时目录；实盘验收前平滑重启单实例 `:8000` |
 
 ## 5. 可行性量化评估

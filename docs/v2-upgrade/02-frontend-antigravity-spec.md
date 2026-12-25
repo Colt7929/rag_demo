@@ -9,7 +9,7 @@
 | `/` | 重定向 | 跳转至 `/verify` |
 | `/verify` | `VerifyPage` | 新建会话首屏，居中输入框与项目/文档范围选择 |
 | `/sessions/:sessionId` | `SessionPage` | 多轮对话工作台（历史轮次流 + 底部常驻追问栏 + 右侧按需审阅面板） |
-| `/runs/:id` | 兼容解析页 | 查询 `GET /api/runs/{id}` 后重定向至 `/sessions/{session_id}#turn-{run_id}` |
+| `/runs/:id` | 兼容解析页 | 查询 `GET /api/runs/{id}`：含 `session_id` 则跳 `/sessions/{session_id}#turn-{run_id}`，为 `null` 则直接以单轮视图渲染 |
 | `/library` / `/library/:docId` | `LibraryPage` | 项目化文档库与带遮罩分块预览抽屉 |
 
 ## 2. 单一左侧栏与响应式规则
@@ -83,4 +83,4 @@
 - 顶栏与标签页全面映射中文：`QUESTION_VERIFY` → `提问核查`，`CLAIM_VERIFY` → `声明核查`，`CHITCHAT` → `日常对话`（不再裸露英文枚举）。
 - `ModelModal`：仅保留左下角单一触发入口；表格列头加 `whitespace-nowrap`，避免 `输入单/价` 竖向折行；模型描述去除内部实验表备注。
 - 所有仅图标操作按钮（删除文档、删除会话、收起/展开侧栏、关闭抽屉）必须具备明确 `aria-label`。
-- `verifyStore.ts`：状态重构为 `{ sessionId, title, projectId, selectedDocIds, turns[], activeRunId }`，新增轮次采用追加式更新，保留 `loadRun(runId)` 单轮定位兼容。
+- `verifyStore.ts`：状态重构为 `{ sessionId, title, projectId, turns[], activeRunId }`（无会话重命名状态，项目模型无 `color`），新增轮次采用追加式更新，保留 `loadRun(runId)` 单轮兼容。

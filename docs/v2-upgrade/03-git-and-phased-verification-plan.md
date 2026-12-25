@@ -6,38 +6,38 @@
 
 - **工作分支**：全部 V2 改动在 `feat/v2-conversational-workbench` 进行，`main` 保持在稳定基线 `d0e0e04` 以便随时对比或回退。
 - **提交粒度**：严格按 Phase A → B → C → D 逐阶段提交，每个阶段使用 Conventional Commits 且仅包含本阶段改动与对应测试，禁止跨阶段混杂。
-- **准入门禁**：上一阶段测试门禁未全绿，绝不进入下一阶段开发；如实盘迁移涉及 `evidence_verify`，仅做幂等加列与回填，严禁删改用户已有 2 份培养方案 PDF 与历史记录。
+- **准入门禁**：上一阶段测试门禁未全绿，绝不进入下一阶段开发；本地库重构统一走 `scripts/reset_local_stores.py` 三存储同步重置，避免 PG 与 Chroma/BM25 不一致。
 - **合入条件**：Phase A–D 全部门禁通过并经用户确认后，再合入 `main`。
 
 ## 2. 阶段总览
 
 | 阶段 | 核心交付 | 提交信息 |
 | :--- | :--- | :--- |
-| **Phase A** | 9 表模型、幂等迁移、项目管理与会话 REST API、PDF 乱码清洗 | `feat(backend): add projects, conversation sessions, and idempotent schema migration` |
+| **Phase A** | 9 表精简模型、`reset_local_stores.py`、项目管理与会话 API、PDF 乱码清洗 | `feat(backend): add 9-table schema, atomic store reset, and project/session APIs` |
 | **Phase B** | 空库短路、多轮指代消解、CoVe 隔离、v2.0 提示词与追问建议、OpenAPI 导出 | `feat(orchestrator): support multi-turn coreference, concise markdown synthesis, and follow-up suggestions` |
 | **Phase C** | 焦点框修复、单一响应式侧栏抽屉、项目化文档库、`ChunkDrawer` 遮罩 | `feat(frontend): unify responsive sidebar, fix focus rings, and add project-based library` |
 | **Phase D** | 多轮对话流、`ThinkingAccordion`、Markdown 与 `FollowUpChips`、设计文档同步 | `feat(workbench): implement Antigravity multi-turn canvas, ThinkingAccordion, and follow-up chips` |
 
 ## 3. 分阶段实施与验证门禁（做完一部分，验证一部分）
 
-### Phase A：存储迁移、项目管理与多轮会话后端 API
-- **改动文件**：`src/storage/models.py`, `database.py`, `repositories.py`, `src/api/schemas.py`, `app.py`, `src/core/retrieval/parser.py`, `configs/models.yaml`, `tests/test_storage.py`, `tests/test_api.py`, `tests/test_chunker.py`。
+### Phase A：精简 9 表模型、三存储重置与项目/会话 API
+- **改动文件**：`src/storage/models.py`, `database.py`, `repositories.py`, `src/api/schemas.py`, `app.py`, `scripts/reset_local_stores.py`, `src/core/retrieval/parser.py`, `configs/models.yaml`, `tests/test_storage.py`, `tests/test_api.py`, `tests/test_chunker.py`。
 - **关键校验项**：
-  1. `projects` / `conversation_sessions` 建表与 `documents.project_id`、`verification_runs.{session_id,turn_index,project_id,suggested_questions_json}` 幂等加列；
+  1. 9 表纯净 `create_all`（去 `color`、去 `sessions.selected_doc_ids`、去 `PATCH /api/sessions`）；
   2. 项目 CRUD、`DELETE` 保留文档归回「未分类」、`PATCH /api/documents/{id}` 更新元数据；
-  3. `GET/PATCH/DELETE /api/sessions`、`409 SESSION_BUSY` 防同会话并发；
+  3. `GET/DELETE /api/sessions`、`409 SESSION_BUSY` 防同会话并发；
   4. `parser.py` 清除 `\uf000-\uf8ff` 乱码；`models.yaml` 清除开发备注。
 - **验证门禁（0 LLM Token）**：
-  - `REQUIRE_PG=1 pytest tests/test_storage.py tests/test_api.py tests/test_chunker.py -v` 全绿（含独立测试库 `evidence_verify_test` 与存量 7 表→9 表迁移单测）；
-  - 实盘检查 `evidence_verify` 迁移后原有 2 份培养方案 PDF 与历史记录条数不变、可查询且项目 API 正常。
+  - `REQUIRE_PG=1 pytest tests/test_storage.py tests/test_api.py tests/test_chunker.py -v` 全绿（基于 `evidence_verify_test` 与 9 表断言）；
+  - 停服运行 `scripts/reset_local_stores.py` 完成 PG/Chroma/BM25 同步初始化自检，验证空库项目与会话 API 正常。
 - **通过后动作**：提交 Phase A。
 
 ### Phase B：多轮防幻觉编排、空库短路与提示词 v2.0
 - **改动文件**：`src/core/retrieval/retriever.py`, `src/core/orchestrator/{schemas,helpers,graph,service}.py`, `prompts/{intent_router,decomposer,synthesizer,faithfulness_auditor}.yaml`, `tests/test_graph.py`, `tests/test_gateway.py`, `scripts/export_openapi.py`, `docs/openapi.json`。
 - **关键校验项**：
   1. `available_doc_count == 0` 时直接短路 `INSUFFICIENT`（0 LLM 调用）；
-  2. 仅 `intent_router`/`decomposer` 接收最近 ≤ 3 轮摘要，`retriever`/`verifier` 严格 CoVe 隔离；
-  3. `synthesizer.yaml v2.0` + `sanitize_answer_markdown` 杜绝 `I01`/`SUPPORTED`/`定向修订` 泄露，并产出 3 条 `suggested_questions`。
+  2. 仅 `intent_router`/`decomposer` 接收最近 ≤ 3 轮结构化已核查命题（首轮不注入），`retriever`/`verifier` 严格 CoVe 隔离；
+  3. 模板输入端符号隔离 + `sanitize_answer_markdown` 仅剥固定标题前缀；`full` 模式产出 3 条 `suggested_questions`，消融/离线模式返 `[]`。
 - **验证门禁（最小 Token 实测）**：
   - `REQUIRE_PG=1 pytest tests/ -v` 全套后端测试全绿；
   - 临时 `uvicorn` 实盘跑 1 次 2 轮 SSE（第 1 轮提问 + 第 2 轮代词追问 `"那修业年限呢？"`），验证指代消解、无枚举泄露、Markdown 分段/表格及 3 条追问返回，随后清理测试会话与文档。
