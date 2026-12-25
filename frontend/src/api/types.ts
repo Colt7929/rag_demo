@@ -14,6 +14,12 @@ export type TraceDetailItem = components["schemas"]["TraceDetailItem"];
 export type ModelsResponse = components["schemas"]["ModelsResponse"];
 export type ModelInfoItem = components["schemas"]["ModelInfoItem"];
 export type HealthResponse = components["schemas"]["HealthResponse"];
+export type ProjectItem = components["schemas"]["ProjectItem"];
+export type ProjectCreateRequest = components["schemas"]["ProjectCreateRequest"];
+export type ProjectUpdateRequest = components["schemas"]["ProjectUpdateRequest"];
+export type DocumentUpdateRequest = components["schemas"]["DocumentUpdateRequest"];
+export type SessionSummaryItem = components["schemas"]["SessionSummaryItem"];
+export type SessionDetailResponse = components["schemas"]["SessionDetailResponse"];
 
 export type UnitStage =
   | "pending"

@@ -130,7 +130,7 @@ export function InputComposer({ disabled = false, submitting = false, onSubmit }
         </div>
       )}
 
-      <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-card)] shadow-[var(--shadow-e1)] focus-within:border-[var(--color-accent)] transition-colors">
+      <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-card)] shadow-[var(--shadow-e1)] focus-within:border-[var(--color-border-strong)] focus-within:shadow-[var(--shadow-e2)] transition-[border-color,box-shadow]">
         <textarea
           ref={taRef}
           value={text}
@@ -163,10 +163,10 @@ export function InputComposer({ disabled = false, submitting = false, onSubmit }
                   value={docSearch}
                   onChange={(e) => setDocSearch(e.target.value)}
                   placeholder="筛选已就绪文档…"
-                  className="mb-2 h-7 w-full rounded-[6px] border border-[var(--color-border)] px-2 text-[12px]"
+                  className="mb-2 h-7 w-full rounded-[6px] border border-[var(--color-border)] px-2 text-[12px] focus:border-[var(--color-border-strong)] focus:outline-none"
                 />
                 <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--color-text-muted)]">
-                  <span>仅显示 READY 文档</span>
+                  <span>仅显示已就绪文档</span>
                   <button
                     type="button"
                     onClick={() => setSelectedIds(null)}

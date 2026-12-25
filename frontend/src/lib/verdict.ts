@@ -100,3 +100,14 @@ export const STANCE_LABEL: Record<string, string> = {
   REFUTES: "反驳",
   NEUTRAL: "中立",
 };
+
+export const INTENT_LABEL: Record<string, string> = {
+  QUESTION_VERIFY: "提问核查",
+  CLAIM_VERIFY: "声明核查",
+  CHITCHAT: "日常对话",
+};
+
+export function getIntentLabel(intent?: string | null): string {
+  if (!intent) return "";
+  return INTENT_LABEL[intent] ?? intent;
+}

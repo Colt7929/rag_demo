@@ -33,7 +33,7 @@ export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
   React.useEffect(() => {
     if (!inspectorOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeInspector();
+      if (e.key === "Escape" && !document.querySelector('[role="dialog"]')) closeInspector();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -130,6 +130,19 @@ export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
 
   return (
     <AnimatePresence>
+      {inspectorOpen && isOverlay && (
+        <m.div
+          key="inspector-backdrop"
+          aria-hidden="true"
+          data-testid="inspector-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+          onClick={closeInspector}
+          className="fixed inset-0 z-[29] bg-black/20"
+        />
+      )}
       {inspectorOpen && (
         <m.aside
           key="inspector-panel"
@@ -139,7 +152,7 @@ export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
           exit={{ opacity: 0, x: 24 }}
           transition={{ duration: 0.32, ease: [0.32, 0.72, 0, 1] }}
           className={cn(
-            "flex h-full w-[420px] max-w-[100vw] shrink-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-card)]",
+            "flex h-full w-[400px] max-w-[100vw] shrink-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-card)]",
             isOverlay && "fixed right-0 top-0 bottom-0 z-[30] shadow-[var(--shadow-e2)]",
           )}
         >

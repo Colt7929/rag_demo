@@ -29,7 +29,7 @@ export function ModelModal() {
       <DialogContent className="max-w-2xl">
         <DialogTitle>模型目录与角色路由</DialogTitle>
         <DialogDescription>
-          以下为后端 configs/models.yaml 的只读配置与估算单价（CNY / 1M Token）。
+          以下为当前启用的模型目录与角色路由配置，以及估算单价（CNY / 1M Token）。
         </DialogDescription>
         {isLoading ? (
           <div className="mt-4 space-y-2">
@@ -44,11 +44,11 @@ export function ModelModal() {
               <table className="w-full text-left text-[12px]">
                 <thead className="bg-[var(--color-subtle)] text-[var(--color-text-secondary)]">
                   <tr>
-                    <th className="px-3 py-2 font-medium">模型 ID</th>
-                    <th className="px-3 py-2 font-medium">平台</th>
-                    <th className="px-3 py-2 font-medium">输入单价</th>
-                    <th className="px-3 py-2 font-medium">输出单价</th>
-                    <th className="px-3 py-2 font-medium">JSON</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">模型 ID</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">平台</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">输入单价</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">输出单价</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">JSON</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -60,10 +60,10 @@ export function ModelModal() {
                           <div className="text-[11px] text-[var(--color-text-muted)]">{m.description}</div>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-[var(--color-text-secondary)]">{m.provider}</td>
-                      <td className="px-3 py-2 font-mono tabular-nums">¥{m.input_price_per_1m.toFixed(2)}</td>
-                      <td className="px-3 py-2 font-mono tabular-nums">¥{m.output_price_per_1m.toFixed(2)}</td>
-                      <td className="px-3 py-2">{m.supports_json_mode ? "支持" : "兼容解析"}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[var(--color-text-secondary)]">{m.provider}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">¥{m.input_price_per_1m.toFixed(2)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">¥{m.output_price_per_1m.toFixed(2)}</td>
+                      <td className="whitespace-nowrap px-3 py-2">{m.supports_json_mode ? "支持" : "兼容解析"}</td>
                     </tr>
                   ))}
                 </tbody>

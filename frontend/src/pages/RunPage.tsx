@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router-dom";
-import { AlertTriangle, ChevronDown, ChevronUp, Cpu, Square } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronUp, Square } from "lucide-react";
 import type { CitationSnapshot, DocStanceItem } from "@/api/types";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { ReportView } from "@/components/ReportView";
@@ -10,7 +10,7 @@ import { UnitList } from "@/components/UnitList";
 import { Button } from "@/components/ui/button";
 import { VerdictBadge } from "@/components/ui/VerdictBadge";
 import { formatDuration } from "@/lib/format";
-import { PIPELINE_MODE_LABEL } from "@/lib/verdict";
+import { getIntentLabel, PIPELINE_MODE_LABEL } from "@/lib/verdict";
 import { useUiStore } from "@/stores/uiStore";
 import { useVerifyStore } from "@/stores/verifyStore";
 
@@ -26,8 +26,7 @@ export function RunPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const store = useVerifyStore();
-  const { inspectorTarget, openCitation, openTraceTab, closeInspector, setModelModalOpen } =
-    useUiStore();
+  const { inspectorTarget, openCitation, openTraceTab, closeInspector } = useUiStore();
   const [expandPrompt, setExpandPrompt] = React.useState(false);
   const [elapsedMs, setElapsedMs] = React.useState(0);
 
@@ -56,6 +55,7 @@ export function RunPage() {
   React.useEffect(() => {
     if (store.status === "COMPLETED" || store.status === "CANCELLED" || store.status === "FAILED") {
       void qc.invalidateQueries({ queryKey: ["runs"] });
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
     }
   }, [store.status, qc]);
 
@@ -119,8 +119,8 @@ export function RunPage() {
               {id?.slice(0, 8)}
             </span>
             {store.routedIntent && (
-              <span className="rounded bg-[var(--color-subtle)] px-1.5 py-0.5 font-medium">
-                {store.routedIntent}
+              <span className="whitespace-nowrap rounded bg-[var(--color-subtle)] px-1.5 py-0.5 font-medium">
+                {getIntentLabel(store.routedIntent)}
               </span>
             )}
             <span className="tabular-nums">
@@ -133,20 +133,13 @@ export function RunPage() {
               {isRunning ? formatDuration(elapsedMs) : formatDuration(store.totalLatencyMs)}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setModelModalOpen(true)}
-              className="btn-press inline-flex h-7 items-center gap-1 rounded-[6px] border border-[var(--color-border)] px-2 text-[12px] text-[var(--color-text-secondary)] hover:text-[var(--color-text)] cursor-pointer"
-            >
-              <Cpu className="h-3.5 w-3.5" /> 模型详情
-            </button>
-            {isRunning && (
+          {isRunning && (
+            <div className="flex items-center gap-2 shrink-0">
               <Button variant="danger" size="sm" onClick={() => void store.cancelRun()}>
                 <Square className="h-3 w-3" /> 取消
               </Button>
-            )}
-          </div>
+            </div>
+          )}
         </header>
 
         {nonFull && (
@@ -254,6 +247,7 @@ export function RunPage() {
                         onClick={() =>
                           void store.startRun(store.lastRequest!, (newId) => {
                             void qc.invalidateQueries({ queryKey: ["runs"] });
+                            void qc.invalidateQueries({ queryKey: ["sessions"] });
                             navigate(`/runs/${newId}`);
                           })
                         }

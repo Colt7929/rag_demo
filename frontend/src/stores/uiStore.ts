@@ -43,11 +43,55 @@ export const useUiStore = create<UiState>((set, get) => ({
   inspectorTarget: null,
   modelModalOpen: false,
   setViewportWidth: (width) => {
+    const prevTier = get().viewportTier;
     const tier = getViewportTier(width);
-    set({ viewportTier: tier });
+    if (prevTier === tier) return;
+    const { historyOpen, inspectorOpen, historyOpenBeforeInspector } = get();
+    if (tier === "narrow") {
+      set({
+        viewportTier: tier,
+        historyOpen: false,
+        historyOpenBeforeInspector: null,
+      });
+    } else if (tier === "medium") {
+      if (inspectorOpen && historyOpen) {
+        set({
+          viewportTier: tier,
+          historyOpen: false,
+          historyOpenBeforeInspector: true,
+        });
+      } else {
+        set({
+          viewportTier: tier,
+          ...(prevTier === "narrow" ? { historyOpen: !inspectorOpen } : {}),
+        });
+      }
+    } else {
+      set({
+        viewportTier: tier,
+        ...(historyOpenBeforeInspector !== null
+          ? { historyOpen: historyOpenBeforeInspector, historyOpenBeforeInspector: null }
+          : prevTier === "narrow"
+            ? { historyOpen: true }
+            : {}),
+      });
+    }
   },
-  toggleHistory: () => set((s) => ({ historyOpen: !s.historyOpen })),
-  setHistoryOpen: (open) => set({ historyOpen: open }),
+  toggleHistory: () => {
+    const { historyOpen, viewportTier } = get();
+    const next = !historyOpen;
+    set({
+      historyOpen: next,
+      ...(next && viewportTier === "narrow" ? { inspectorOpen: false } : {}),
+    });
+  },
+  setHistoryOpen: (open) => {
+    const { viewportTier } = get();
+    set({
+      historyOpen: open,
+      ...(open && viewportTier === "narrow" ? { inspectorOpen: false } : {}),
+    });
+  },
   openCitation: (target) => {
     const { viewportTier, historyOpen, inspectorOpen } = get();
     const shouldAutoCollapse = viewportTier === "medium" && !inspectorOpen && historyOpen;
@@ -57,7 +101,9 @@ export const useUiStore = create<UiState>((set, get) => ({
       inspectorTarget: { ...target, flashKey: ++flashCounter },
       ...(shouldAutoCollapse
         ? { historyOpen: false, historyOpenBeforeInspector: true }
-        : {}),
+        : viewportTier === "narrow" && historyOpen
+          ? { historyOpen: false }
+          : {}),
     });
   },
   openTraceTab: () => {
@@ -68,7 +114,9 @@ export const useUiStore = create<UiState>((set, get) => ({
       inspectorTab: "trace",
       ...(shouldAutoCollapse
         ? { historyOpen: false, historyOpenBeforeInspector: true }
-        : {}),
+        : viewportTier === "narrow" && historyOpen
+          ? { historyOpen: false }
+          : {}),
     });
   },
   setInspectorTab: (tab) => set({ inspectorTab: tab }),

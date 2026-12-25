@@ -6,7 +6,7 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function getViewportTier(width: number): "wide" | "medium" | "narrow" {
-  if (width >= 1536) return "wide";
+  if (width >= 1440) return "wide";
   if (width >= 1280) return "medium";
   return "narrow";
 }
