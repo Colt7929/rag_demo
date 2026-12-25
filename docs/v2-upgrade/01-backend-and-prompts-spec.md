@@ -20,7 +20,7 @@
 本地开发阶段数据库可直接重建，不再引入运行时 `ALTER TABLE` 补丁与历史孤立记录回填代码：
 
 1. `init_db()` 保持纯粹的 `Base.metadata.create_all(bind=target)`（幂等建 9 张表）。
-2. 新增脚本 `scripts/reset_local_stores.py`（须在停服状态下执行）：原子化执行 PG `drop_all + create_all`，同时清空 `data/chroma` 并删除 `data/bm25_index.json`，杜绝幽灵向量残留。
+2. 新增脚本 `scripts/reset_local_stores.py`（须在停服状态下执行）：原子化执行 PG `drop_all + create_all`，同时清空 `data/chroma` 并删除 `data/bm25/index.json`，杜绝幽灵向量残留。
 3. 离线评测脚本直调 `run_verification_sync` 时保持 `session_id = NULL`，不在前端历史栏产生脏会话。
 
 ## 3. REST 与 POST SSE 接口契约变更

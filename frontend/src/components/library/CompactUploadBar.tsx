@@ -51,7 +51,7 @@ export function CompactUploadBar({
           maxLength={64}
           onChange={(e) => onChangeVersion(e.target.value)}
           placeholder="版本如 v2025"
-          className="h-7 w-24 rounded-[6px] border border-[var(--color-border)] bg-white px-2 text-[12px] focus:border-[var(--color-border-strong)]"
+          className="h-7 w-[116px] min-w-[112px] rounded-[6px] border border-[var(--color-border)] bg-white px-2 text-[12px] focus:border-[var(--color-border-strong)]"
         />
         <input
           aria-label="上传预设生效日期"
@@ -59,7 +59,7 @@ export function CompactUploadBar({
           maxLength={32}
           onChange={(e) => onChangeEffectiveDate(e.target.value)}
           placeholder="生效日 2025-09-01"
-          className="h-7 w-32 rounded-[6px] border border-[var(--color-border)] bg-white px-2 text-[12px] focus:border-[var(--color-border-strong)]"
+          className="h-7 w-[152px] min-w-[144px] rounded-[6px] border border-[var(--color-border)] bg-white px-2 text-[12px] focus:border-[var(--color-border-strong)]"
         />
         <Button variant="primary" size="sm" onClick={onTriggerUpload}>
           <Upload className="h-3.5 w-3.5" /> 选择文件

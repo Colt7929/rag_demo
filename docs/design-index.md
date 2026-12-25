@@ -8,16 +8,16 @@
 
 ## 文档导航
 
-1. [design-01-architecture-and-backend.md](file:///f:/毕设/evidence_verification_agent/docs/design-01-architecture-and-backend.md) — 范围、选型对比、PG-1 存储与 7 张表、六环节状态机、提示词与多模型网关、评测方案
-2. [design-02-api-and-sse-contract.md](file:///f:/毕设/evidence_verification_agent/docs/design-02-api-and-sse-contract.md) — REST 接口、POST SSE 实时事件流、错误码与 OpenAPI 类型生成契约
-3. [design-03-frontend-spec.md](file:///f:/毕设/evidence_verification_agent/docs/design-03-frontend-spec.md) — F1 技术栈、设计令牌、布局、双主页面交互、12 项核心动效、无障碍与 P0/P1/P2 分级
+1. [design-01-architecture-and-backend.md](file:///f:/毕设/evidence_verification_agent/docs/design-01-architecture-and-backend.md) — 范围、选型对比、PG-1 存储与 9 张表（V2）、六环节状态机、多轮指代消解与追问建议、提示词与多模型网关、评测方案
+2. [design-02-api-and-sse-contract.md](file:///f:/毕设/evidence_verification_agent/docs/design-02-api-and-sse-contract.md) — 项目/文档/会话/核查 REST 接口、POST SSE 实时事件流、错误码与 OpenAPI 类型生成契约
+3. [design-03-frontend-spec.md](file:///f:/毕设/evidence_verification_agent/docs/design-03-frontend-spec.md) — F1 技术栈、设计令牌、单一响应式侧栏、Antigravity 多轮对话工作台、项目化文档库、动效与无障碍
 
 ## 论文章节与模块映射
 
 | 论文章节 | 核心内容 | 对应文档 |
 | :--- | :--- | :--- |
-| 第 3 章 总体设计 | 需求、五层解耦架构、PG 7 张表（6 业务实体 E-R + 1 缓存表）、API/SSE 契约 | `design-01` / `design-02` |
-| 第 4 章 核心实现 | 三级溯源混合检索、六环节状态机、提示词工程、多模型网关、前端工作台 | `design-01` / `design-03` |
+| 第 3 章 总体设计 | 需求、五层解耦架构、PG 9 张表（8 业务实体 E-R + 1 缓存表）、项目/会话 API 与 SSE 契约 | `design-01` / `design-02` |
+| 第 4 章 核心实现 | 三级溯源混合检索、六环节状态机、多轮指代消解、提示词工程 v2.0、多模型网关、Antigravity 前端工作台 | `design-01` / `design-03` |
 | 第 5 章 测试与实验 | 双轨 80 条基准、4 组定量实验（门控/消融/多模型/并发与失败归因） | `design-01` 第八节 |
 
 ## 明确留给实现者决定的事项（What's Left to the Builder）

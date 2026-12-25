@@ -572,7 +572,7 @@ def build_verification_graph(ctx: RunContext):
 
         evidence_items = [
             {"alias": a, "doc_name": m["doc_name"], "doc_version": m.get("doc_version"),
-             "content": m["content"]}
+             "effective_date": m.get("effective_date"), "content": m["content"]}
             for a, m in ctx.alias_map.items()
         ]
         prompt_verdicts = format_verdicts_for_prompt(verdicts)
@@ -631,9 +631,7 @@ def build_verification_graph(ctx: RunContext):
                 "faithfulness_auditor",
                 {
                     "verdicts": prompt_verdicts,
-                    "evidence_items": [
-                        {"alias": a, "content": m["content"]} for a, m in ctx.alias_map.items()
-                    ],
+                    "evidence_items": evidence_items,
                     "answer_markdown": cleaned_md,
                 },
             )

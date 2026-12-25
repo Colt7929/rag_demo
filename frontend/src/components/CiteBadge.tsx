@@ -40,6 +40,12 @@ export function CiteBadge({ citeIndex, citation, active = false, onOpen }: CiteB
     closeTimer.current = setTimeout(() => setOpen(false), 120);
   };
 
+  const closeAndOpen = () => {
+    clearTimers();
+    setOpen(false);
+    onOpen(citation);
+  };
+
   const invalid = citation.hard_audit_passed === false;
   const deleted = citation.doc_deleted === true;
   const locationParts = [citation.section_title, citation.page_no ? `第 ${citation.page_no} 页` : null]
@@ -47,18 +53,20 @@ export function CiteBadge({ citeIndex, citation, active = false, onOpen }: CiteB
     .join(" · ");
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setOpen(false);
+      }}
+    >
       <PopoverTrigger asChild>
         <button
           type="button"
           data-cite-index={citeIndex}
           onMouseEnter={handleEnter}
           onMouseLeave={handleLeave}
-          onClick={() => {
-            clearTimers();
-            setOpen(false);
-            onOpen(citation);
-          }}
+          onPointerDown={clearTimers}
+          onClick={closeAndOpen}
           aria-label={`引用 ${citeIndex}：${citation.doc_name}${deleted ? "（原文档已删除）" : ""}${invalid ? "（校验未通过）" : ""}`}
           className={cn(
             "btn-press mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] px-1 align-super font-mono text-[11px] leading-none tabular-nums cursor-pointer",
@@ -108,10 +116,8 @@ export function CiteBadge({ citeIndex, citation, active = false, onOpen }: CiteB
         </p>
         <button
           type="button"
-          onClick={() => {
-            setOpen(false);
-            onOpen(citation);
-          }}
+          onPointerDown={clearTimers}
+          onClick={closeAndOpen}
           className="btn-press mt-2.5 text-[12px] font-medium text-[var(--color-accent)] hover:text-[var(--color-accent-hover)] cursor-pointer"
         >
           在原文中查看 →

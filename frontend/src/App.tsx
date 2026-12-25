@@ -3,6 +3,9 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./components/AppShell";
 import { VerifyPage } from "./pages/VerifyPage";
 
+const SessionPage = React.lazy(() =>
+  import("./pages/SessionPage").then((m) => ({ default: m.SessionPage })),
+);
 const RunPage = React.lazy(() =>
   import("./pages/RunPage").then((m) => ({ default: m.RunPage })),
 );
@@ -28,6 +31,7 @@ export function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/verify" replace />} />
           <Route path="/verify" element={<VerifyPage />} />
+          <Route path="/sessions/:sessionId" element={<SessionPage />} />
           <Route path="/runs/:id" element={<RunPage />} />
           <Route path="/library" element={<LibraryPage />} />
           <Route path="/library/:docId" element={<LibraryPage />} />

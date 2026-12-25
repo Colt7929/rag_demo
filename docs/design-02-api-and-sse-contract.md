@@ -26,8 +26,11 @@
 
 | 方法与路径 | 说明 | 关键参数 / 响应 |
 | :--- | :--- | :--- |
-| `POST /api/documents/upload` | 异步上传入库 | `multipart/form-data`: `file`（白名单 `.md/.txt/.pdf`，≤ 20 MB）, 可选 `doc_version`, `effective_date` → `202 {doc_id, status: "INDEXING"}`；重复返 `409 {existing_doc_id}`；扫描件/非法格式返 `422` |
-| `GET /api/documents` | 文档列表 | Query: `status`, `sort`, `q` → 返回 `doc_id`, `doc_seq`, `filename`, `file_type`, `doc_version`, `effective_date`, `status`, `index_stage`, `index_progress`, `error_message`, `parent_count`, `evidence_count`（SQL 聚合）, `char_count`, `created_at` |
+| `POST /api/documents/upload` | 异步上传入库 | `multipart/form-data`: `file`（`.md/.txt/.pdf`，≤ 20 MB）, 可选 `project_id`, `doc_version`, `effective_date` → `202 {doc_id, status: "INDEXING"}`；重复返 `409`；扫描件/非法格式返 `422` |
+| `GET /api/documents` | 文档列表 | Query: `status`, `sort`, `q`, `project_id`（支持 `unassigned`）→ 返回文档元数据、项目信息与 SQL 聚合块数 |
+| `PATCH /api/documents/{doc_id}` | 更新文档元数据 | Body: `{project_id?, doc_version?, effective_date?}` → 即时更新无需重传 |
+| `GET/POST /api/projects` | 项目列表/新建 | `POST {name, description?}` → `201 ProjectItem`（无 `color` 字段） |
+| `PATCH/DELETE /api/projects/{project_id}` | 重命名/删除项目 | `DELETE` 仅将文档与会话的 `project_id` 置 `NULL` 归回未分类，不删文档与索引 |
 | `DELETE /api/documents/{doc_id}` | 删除文档与索引 | 反向删除事务 → `204` |
 | `GET /api/documents/{doc_id}/context` | 引用精确溯源上下文 | Query: `ev_id` → 返回所属父块全文、`rel_start`/`rel_end` 及文档元数据；文档已删返 `404 DOC_DELETED` |
 | `GET /api/documents/{doc_id}/chunks` | 分页切分预览 | Query: `offset=0`, `limit=100`, `q` → 返回 `{total, items[]}`；按 `(chunk_order, rel_start)` 排序，每项含 `ev_id`, `parent_id`, `section_title`, `page_no`, `chunk_order`, `rel_start`, `rel_end`, `content` |
@@ -38,7 +41,9 @@
 ### 3.1 请求体（`POST /api/verify/stream`）
 ```json
 {
-  "user_input": "2024版培养方案总学分从165调到160，实践学分不变。",
+  "user_input": "那修业年限呢？",
+  "session_id": "uuid-session-or-null",
+  "project_id": "uuid-project-or-null",
   "selected_doc_ids": ["uuid-1", "uuid-2"],
   "model_preset": "balanced",
   "single_model_id": null,
@@ -72,13 +77,13 @@
 
 | 事件名 `event` | 触发时机 | `payload` 核心字段 |
 | :--- | :--- | :--- |
-| `run_created` | **首帧必发**（任务落库后） | `run_id`, `status: "RUNNING"`（前端立即跳转 `/runs/:id`） |
+| `run_created` | **首帧必发**（任务落库后） | `run_id`, `session_id`, `turn_index`, `status: "RUNNING"`（前端跳转 `/sessions/:session_id`） |
 | `intent_routed` | 环节 1 完成 | `routed_intent`, `router_method` (`rule`/`llm`), `direct_reply`（仅 `CHITCHAT` 非空，随后紧发 `completed` 且 `overall_verdict="CHITCHAT"`, `citations=[]`） |
 | `decomposed` | 环节 2 完成 | `units[]` (`item_id`, `seq_no`, `item_text`, `item_type`), `skipped_sentences[]` (`text`, `reason`) |
 | `unit_status` | 单单元阶段变化 | `item_id`, `stage` (`retrieving_r1`/`rewriting_r2`/`verifying`), `original_query`, `rewritten_query`, `rerank_top_score` |
 | `unit_verified` | 单单元核查完成 | `item_id`, `verdict`, `conflict_type`, `conflict_point`, `doc_stances[]`, `rationale`, `duration_ms` |
 | `audit_status` | 环节 5 子阶段推进 | `stage` (`synthesizing`/`hard_auditing`/`faithfulness_checking`/`revising`), `revision_no`, `note` |
-| `completed` | 全部确认完成 | `status: "COMPLETED"`, `overall_verdict`, `final_answer` (含 `[[cite:n]]`), `citations[]` (完整快照), `audit_passed`, `revision_count`, `summary_counts`, `total_latency_ms`, `total_tokens`, `estimated_cost_cny`, `step_count`, `llm_call_count` |
+| `completed` | 全部确认完成 | `status: "COMPLETED"`, `overall_verdict`, `final_answer` (含 `[[cite:n]]`), `suggested_questions[]`, `citations[]`, `audit_passed`, `revision_count`, `summary_counts`, `total_latency_ms`, `total_tokens`, `estimated_cost_cny`, `step_count`, `llm_call_count` |
 | `cancelled` | 显式取消或 90s 硬超时 | `status: "CANCELLED"`, `completed_units` |
 | `error` | 不可恢复异常 | `error_code`, `message`, `retryable` |
 
@@ -123,7 +128,10 @@
 
 | 方法与路径 | 说明 | 关键行为 / 响应 |
 | :--- | :--- | :--- |
-| `GET /api/runs` | 历史核查列表 | Query: `offset=0`, `limit=30`, `q` → 返回 `run_id`, `user_input` (摘要), `status`, `overall_verdict`, `summary_counts`, `created_at` |
+| `GET /api/sessions` | 多轮会话列表 | Query: `offset`, `limit`, `q`, `project_id` → 返回 `session_id`, `title`, `project_id`, `turn_count`, `latest_verdict`, `summary_counts`, `updated_at` |
+| `GET /api/sessions/{session_id}` | 会话详情 | 返回会话元数据与按 `turn_index` 升序排列的 `turns[]`（每轮同 `RunDetailResponse`）；并发同会话发起新轮返 `409 SESSION_BUSY` |
+| `DELETE /api/sessions/{session_id}` | 删除会话 | 级联删除其下全部轮次、裁决与轨迹 → `204` |
+| `GET /api/runs` | 历史核查列表（兼容） | Query: `offset=0`, `limit=30`, `q` → 返回 `run_id`, `user_input` (摘要), `status`, `overall_verdict`, `summary_counts`, `created_at` |
 | `GET /api/runs/{run_id}` | 报告详情与恢复 | `RUNNING` 时返回已完成增量单元供刷新 1.5s 轮询恢复；完成后返回完整报告、`citations[]` 快照、`verdicts[]` 与 `traces[]`（含 `started_offset_ms`, `duration_ms`, `top_candidates`） |
 | `POST /api/runs/{run_id}/cancel` | 显式取消运行任务 | 置状态 `CANCELLED` 并取消后端协程 → `200` |
 | `DELETE /api/runs/{run_id}` | 删除历史记录 | 级联删除裁决与轨迹 → `204` |

@@ -40,17 +40,23 @@ export function RunPage() {
       }
       void cur.loadRun(id).then(() => {
         const after = useVerifyStore.getState();
+        if (after.runId === id && after.sessionId) {
+          navigate(`/sessions/${after.sessionId}#turn-${id}`, { replace: true });
+          return;
+        }
         if (after.runId === id && after.status === "RUNNING" && !after.sseConnected) {
           after.resumePolling(id);
         }
       });
+    } else if (cur.sessionId) {
+      navigate(`/sessions/${cur.sessionId}#turn-${id}`, { replace: true });
     } else if (cur.status === "RUNNING" && !cur.sseConnected && !cur.pollingActive) {
       cur.resumePolling(id);
     }
     return () => {
       useVerifyStore.getState().stopPolling();
     };
-  }, [id, closeInspector]);
+  }, [id, closeInspector, navigate]);
 
   React.useEffect(() => {
     if (store.status === "COMPLETED" || store.status === "CANCELLED" || store.status === "FAILED") {
@@ -71,6 +77,7 @@ export function RunPage() {
   const handleOpenCite = React.useCallback(
     (c: CitationSnapshot) => {
       openCitation({
+        runId: id ?? null,
         docId: c.doc_id,
         evId: c.ev_id,
         citeIndex: c.cite_index,
@@ -78,12 +85,13 @@ export function RunPage() {
         docDeleted: c.doc_deleted,
       });
     },
-    [openCitation],
+    [id, openCitation],
   );
 
   const handleInspectStance = React.useCallback(
     (s: DocStanceItem) => {
       openCitation({
+        runId: id ?? null,
         docId: s.doc_id,
         evId: s.ev_id,
         citeIndex: s.cite_index ?? null,
@@ -103,7 +111,7 @@ export function RunPage() {
         docDeleted: s.doc_deleted,
       });
     },
-    [openCitation],
+    [id, openCitation],
   );
 
   const isRunning = store.status === "RUNNING" || store.status === "STARTING";
@@ -221,7 +229,7 @@ export function RunPage() {
                 activeCiteIndex={inspectorTarget?.citeIndex ?? null}
                 onOpenCite={handleOpenCite}
                 onInspectStance={handleInspectStance}
-                onOpenTrace={openTraceTab}
+                onOpenTrace={() => openTraceTab(id ?? null)}
               />
             )}
 
@@ -245,10 +253,10 @@ export function RunPage() {
                         variant="primary"
                         size="sm"
                         onClick={() =>
-                          void store.startRun(store.lastRequest!, (newId) => {
+                          void store.startRun(store.lastRequest!, (newId, sid) => {
                             void qc.invalidateQueries({ queryKey: ["runs"] });
                             void qc.invalidateQueries({ queryKey: ["sessions"] });
-                            navigate(`/runs/${newId}`);
+                            navigate(sid ? `/sessions/${sid}` : `/runs/${newId}`);
                           })
                         }
                       >
@@ -269,7 +277,7 @@ export function RunPage() {
         </div>
       </div>
 
-      <InspectorPanel citations={store.citations} traces={store.traces} />
+      <InspectorPanel runId={id ?? null} citations={store.citations} traces={store.traces} />
     </div>
   );
 }

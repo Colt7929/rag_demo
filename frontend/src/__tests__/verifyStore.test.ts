@@ -233,4 +233,116 @@ describe("verifyStore POST SSE & polling recovery", () => {
     await useVerifyStore.getState().loadRun("run-hy", { silent: true });
     expect(useVerifyStore.getState().status).toBe("COMPLETED");
   });
+
+  it("loads session sorted by turn_index and appends Turn 2 without wiping Turn 1", async () => {
+    vi.spyOn(apiClient, "GET").mockResolvedValueOnce({
+      data: {
+        session_id: "sess-mt",
+        title: "多轮测试",
+        project_id: "proj-1",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        turns: [
+          {
+            run_id: "r2", session_id: "sess-mt", turn_index: 2, user_input: "第二问",
+            status: "COMPLETED", pipeline_mode: "full", overall_verdict: "SUPPORTED",
+            final_answer: "第二答", suggested_questions: ["追问A"], skipped_sentences: [],
+            citations: [], revision_count: 0, summary_counts: {}, total_tokens: 10,
+            estimated_cost_cny: 0, created_at: new Date().toISOString(), verdicts: [], traces: [],
+          },
+          {
+            run_id: "r1", session_id: "sess-mt", turn_index: 1, user_input: "第一问",
+            status: "COMPLETED", pipeline_mode: "full", overall_verdict: "SUPPORTED",
+            final_answer: "第一答", suggested_questions: [], skipped_sentences: [],
+            citations: [], revision_count: 0, summary_counts: {}, total_tokens: 10,
+            estimated_cost_cny: 0, created_at: new Date().toISOString(), verdicts: [], traces: [],
+          },
+        ],
+      },
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    await useVerifyStore.getState().loadSession("sess-mt");
+    expect(useVerifyStore.getState().turns.map((t) => t.runId)).toEqual(["r1", "r2"]);
+
+    const encoder = new TextEncoder();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode(
+              `event: run_created\ndata: ${JSON.stringify({ seq: 1, run_id: "r3", ts_offset_ms: 0, payload: { run_id: "r3", session_id: "sess-mt", turn_index: 3, status: "RUNNING" } })}\n\n`,
+            ));
+            ctrl.enqueue(encoder.encode(
+              `event: completed\ndata: ${JSON.stringify({ seq: 2, run_id: "r3", ts_offset_ms: 50, payload: { status: "COMPLETED", overall_verdict: "SUPPORTED", final_answer: "第三答", suggested_questions: ["追问B"], citations: [], audit_passed: true, revision_count: 0, summary_counts: {}, total_latency_ms: 50, total_tokens: 5, estimated_cost_cny: 0, step_count: 1, llm_call_count: 1 } })}\n\n`,
+            ));
+            ctrl.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    ));
+    vi.spyOn(apiClient, "GET").mockResolvedValueOnce({
+      data: {
+        run_id: "r3", session_id: "sess-mt", turn_index: 3, user_input: "第三问",
+        status: "COMPLETED", pipeline_mode: "full", overall_verdict: "SUPPORTED",
+        final_answer: "第三答", suggested_questions: ["追问B"], skipped_sentences: [],
+        citations: [], revision_count: 0, summary_counts: {}, total_tokens: 5,
+        estimated_cost_cny: 0, created_at: new Date().toISOString(), verdicts: [], traces: [],
+      },
+      response: new Response(null, { status: 200 }),
+    } as never);
+
+    await useVerifyStore.getState().startRun({
+      user_input: "第三问", session_id: "sess-mt", model_preset: "balanced",
+      pipeline_mode: "full", use_cache: true,
+    });
+    const st = useVerifyStore.getState();
+    expect(st.turns.map((t) => t.runId)).toEqual(["r1", "r2", "r3"]);
+    expect(st.turns[0].finalAnswer).toBe("第一答");
+    expect(st.turns[2].suggestedQuestions).toEqual(["追问B"]);
+  });
+
+  it("ignores stale AbortError when a new stream supersedes the previous stream", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const firstFetch = new Promise<Response>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const encoder = new TextEncoder();
+    const secondResp = new Response(
+      new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(encoder.encode(
+            `event: run_created\ndata: ${JSON.stringify({ seq: 1, run_id: "r-new", ts_offset_ms: 0, payload: { run_id: "r-new", session_id: "sess-race", turn_index: 1, status: "RUNNING" } })}\n\n`,
+          ));
+          ctrl.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(firstFetch)
+      .mockResolvedValueOnce(secondResp);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const p1 = useVerifyStore.getState().startRun({
+      user_input: "旧请求", model_preset: "balanced", pipeline_mode: "full", use_cache: true,
+    });
+    const p2 = useVerifyStore.getState().startRun({
+      user_input: "新请求", model_preset: "balanced", pipeline_mode: "full", use_cache: true,
+    });
+
+    const abortErr = new Error("aborted");
+    abortErr.name = "AbortError";
+    rejectFirst(abortErr);
+
+    await p1;
+    await p2;
+
+    const st = useVerifyStore.getState();
+    expect(st.runId).toBe("r-new");
+    expect(st.activeRunId).toBe("r-new");
+    expect(st.turns[0].userInput).toBe("新请求");
+    st.stopPolling();
+  });
 });

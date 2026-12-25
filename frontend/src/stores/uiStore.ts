@@ -3,6 +3,7 @@ import type { CitationSnapshot } from "@/api/types";
 import { getViewportTier } from "@/lib/utils";
 
 export interface InspectorTarget {
+  runId?: string | null;
   docId: string;
   evId: string;
   citeIndex: number | null;
@@ -17,13 +18,14 @@ interface UiState {
   historyOpenBeforeInspector: boolean | null;
   inspectorOpen: boolean;
   inspectorTab: "source" | "trace";
+  inspectorRunId: string | null;
   inspectorTarget: InspectorTarget | null;
   modelModalOpen: boolean;
   setViewportWidth: (width: number) => void;
   toggleHistory: () => void;
   setHistoryOpen: (open: boolean) => void;
   openCitation: (target: Omit<InspectorTarget, "flashKey">) => void;
-  openTraceTab: () => void;
+  openTraceTab: (runId?: string | null) => void;
   setInspectorTab: (tab: "source" | "trace") => void;
   closeInspector: () => void;
   setModelModalOpen: (open: boolean) => void;
@@ -40,6 +42,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   historyOpenBeforeInspector: null,
   inspectorOpen: false,
   inspectorTab: "source",
+  inspectorRunId: null,
   inspectorTarget: null,
   modelModalOpen: false,
   setViewportWidth: (width) => {
@@ -98,6 +101,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({
       inspectorOpen: true,
       inspectorTab: "source",
+      inspectorRunId: target.runId ?? null,
       inspectorTarget: { ...target, flashKey: ++flashCounter },
       ...(shouldAutoCollapse
         ? { historyOpen: false, historyOpenBeforeInspector: true }
@@ -106,12 +110,16 @@ export const useUiStore = create<UiState>((set, get) => ({
           : {}),
     });
   },
-  openTraceTab: () => {
-    const { viewportTier, historyOpen, inspectorOpen } = get();
+  openTraceTab: (runId) => {
+    const { viewportTier, historyOpen, inspectorOpen, inspectorTarget } = get();
     const shouldAutoCollapse = viewportTier === "medium" && !inspectorOpen && historyOpen;
+    const clearStaleTarget =
+      runId !== undefined && inspectorTarget !== null && inspectorTarget.runId !== runId;
     set({
       inspectorOpen: true,
       inspectorTab: "trace",
+      ...(runId !== undefined ? { inspectorRunId: runId } : {}),
+      ...(clearStaleTarget ? { inspectorTarget: null } : {}),
       ...(shouldAutoCollapse
         ? { historyOpen: false, historyOpenBeforeInspector: true }
         : viewportTier === "narrow" && historyOpen

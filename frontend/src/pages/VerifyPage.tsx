@@ -25,10 +25,10 @@ export function VerifyPage() {
   const offline = isError || (health != null && health.pg !== "ok");
 
   const handleSubmit = (req: VerifyStreamRequest) => {
-    void startRun(req, (runId) => {
+    void startRun(req, (runId, sessionId) => {
       void qc.invalidateQueries({ queryKey: ["runs"] });
       void qc.invalidateQueries({ queryKey: ["sessions"] });
-      navigate(`/runs/${runId}`);
+      navigate(sessionId ? `/sessions/${sessionId}` : `/runs/${runId}`);
     });
   };
 

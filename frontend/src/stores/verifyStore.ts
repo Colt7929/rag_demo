@@ -1,73 +1,49 @@
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { create } from "zustand";
 import { apiClient, extractApiError } from "@/api/client";
-import type {
-  CitationSnapshot,
-  LiveUnitState,
-  RunDetailResponse,
-  SkippedSentence,
-  SseEnvelope,
-  TraceDetailItem,
-  UnitStage,
-  VerifyStreamRequest,
-} from "@/api/types";
+import type { SseEnvelope, VerifyStreamRequest } from "@/api/types";
+import {
+  createEmptyTurn,
+  mapDetailToTurn,
+  mergeHydratedTurn,
+  reduceTurnEvent,
+  sortTurns,
+  type AuditStage,
+  type RunStatus,
+  type TurnState,
+} from "./verifyTypes";
 
-export type RunStatus = "IDLE" | "STARTING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED";
-export type AuditStage =
-  | null
-  | "synthesizing"
-  | "hard_auditing"
-  | "faithfulness_checking"
-  | "revising";
+export type { AuditStage, RunStatus, TurnState };
 
-export interface VerifyStoreState {
+type OnCreatedFn = (runId: string, sessionId?: string | null) => void;
+
+export interface VerifyStoreState extends Omit<TurnState, "runId" | "turnIndex"> {
   runId: string | null;
-  status: RunStatus;
-  userInput: string;
-  selectedDocIds: string[] | null;
-  modelPreset: "balanced" | "single";
-  singleModelId: string | null;
-  pipelineMode: VerifyStreamRequest["pipeline_mode"];
-  routedIntent: string | null;
-  routerMethod: string | null;
-  directReply: string | null;
-  units: LiveUnitState[];
-  skippedSentences: SkippedSentence[];
-  auditStage: AuditStage;
-  revisionNo: number;
-  auditNote: string;
-  overallVerdict: string | null;
-  finalAnswer: string | null;
-  citations: CitationSnapshot[];
-  auditPassed: boolean | null;
-  revisionCount: number;
-  summaryCounts: Record<string, number>;
-  totalLatencyMs: number | null;
-  totalTokens: number;
-  estimatedCostCny: number;
-  stepCount: number;
-  llmCallCount: number;
-  traces: TraceDetailItem[];
-  startedAtMs: number | null;
-  errorCode: string | null;
-  errorMessage: string | null;
-  retryable: boolean;
+  turnIndex: number;
+  sessionId: string | null;
+  title: string;
+  projectId: string | null;
+  turns: TurnState[];
+  activeRunId: string | null;
+  loadingSession: boolean;
+  sessionError: string | null;
   pollingActive: boolean;
   sseConnected: boolean;
   lastRequest: VerifyStreamRequest | null;
-  applySseEvent: (eventName: string, rawData: string, onCreated?: (runId: string) => void) => void;
+  applySseEvent: (eventName: string, rawData: string, onCreated?: OnCreatedFn) => void;
   flushPendingEvents: () => void;
-  startRun: (req: VerifyStreamRequest, onCreated?: (runId: string) => void) => Promise<void>;
-  cancelRun: () => Promise<void>;
+  startRun: (req: VerifyStreamRequest, onCreated?: OnCreatedFn) => Promise<void>;
+  cancelRun: (targetRunId?: string) => Promise<void>;
   abortActiveStream: () => void;
+  loadSession: (sessionId: string, opts?: { silent?: boolean }) => Promise<void>;
   loadRun: (runId: string, opts?: { silent?: boolean }) => Promise<void>;
   resumePolling: (runId: string) => void;
   stopPolling: () => void;
   reset: () => void;
 }
-
-const initialData = {
+const emptyMirror = {
   runId: null as string | null,
+  turnIndex: 1,
   status: "IDLE" as RunStatus,
   userInput: "",
   selectedDocIds: null as string[] | null,
@@ -77,14 +53,15 @@ const initialData = {
   routedIntent: null as string | null,
   routerMethod: null as string | null,
   directReply: null as string | null,
-  units: [] as LiveUnitState[],
-  skippedSentences: [] as SkippedSentence[],
+  units: [],
+  skippedSentences: [],
   auditStage: null as AuditStage,
   revisionNo: 0,
   auditNote: "",
   overallVerdict: null as string | null,
   finalAnswer: null as string | null,
-  citations: [] as CitationSnapshot[],
+  suggestedQuestions: [] as string[],
+  citations: [],
   auditPassed: null as boolean | null,
   revisionCount: 0,
   summaryCounts: {} as Record<string, number>,
@@ -93,188 +70,40 @@ const initialData = {
   estimatedCostCny: 0,
   stepCount: 0,
   llmCallCount: 0,
-  traces: [] as TraceDetailItem[],
+  traces: [],
   startedAtMs: null as number | null,
   errorCode: null as string | null,
   errorMessage: null as string | null,
   retryable: false,
+};
+
+const initialSession = {
+  ...emptyMirror,
+  sessionId: null as string | null,
+  title: "",
+  projectId: null as string | null,
+  turns: [] as TurnState[],
+  activeRunId: null as string | null,
+  loadingSession: false,
+  sessionError: null as string | null,
   pollingActive: false,
   sseConnected: false,
   lastRequest: null as VerifyStreamRequest | null,
 };
-
 let abortCtrl: AbortController | null = null;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let rafId: number | null = null;
-let loadRunSeq = 0;
-let pendingQueue: Array<{ event: string; payload: Record<string, unknown>; onCreated?: (id: string) => void }> = [];
-
-function mapDetailToPatch(detail: RunDetailResponse): Partial<VerifyStoreState> {
-  const units: LiveUnitState[] = (detail.verdicts || []).map((v) => ({
-    item_id: v.item_id,
-    seq_no: v.seq_no,
-    item_text: v.item_text,
-    item_type: v.item_type,
-    stage: "done",
-    verdict: v.verdict,
-    conflict_type: v.conflict_type,
-    conflict_point: v.conflict_point,
-    doc_stances: v.doc_stances,
-    rationale: v.rationale,
-  }));
-  const mc = (detail.model_config_json || {}) as Record<string, unknown>;
-  const traces = detail.traces || [];
-  const llmCount = traces.filter((t) => (t.prompt_tokens || 0) + (t.completion_tokens || 0) > 0).length;
-  return {
-    runId: detail.run_id,
-    status: (detail.status as RunStatus) || "COMPLETED",
-    userInput: detail.user_input,
-    selectedDocIds: detail.selected_doc_ids ?? null,
-    modelPreset: mc.model_preset === "single" ? "single" : "balanced",
-    singleModelId: typeof mc.single_model_id === "string" ? mc.single_model_id : null,
-    pipelineMode: (detail.pipeline_mode as VerifyStreamRequest["pipeline_mode"]) || "full",
-    routedIntent: detail.routed_intent ?? null,
-    directReply: detail.overall_verdict === "CHITCHAT" ? detail.final_answer ?? null : null,
-    units,
-    skippedSentences: (detail.skipped_sentences || []).map((s) => ({
-      text: String(s.text ?? ""),
-      reason: s.reason ? String(s.reason) : undefined,
-    })),
-    overallVerdict: detail.overall_verdict ?? null,
-    finalAnswer: detail.final_answer ?? null,
-    citations: detail.citations || [],
-    auditPassed: detail.audit_passed ?? null,
-    revisionCount: detail.revision_count ?? 0,
-    summaryCounts: detail.summary_counts || {},
-    totalLatencyMs: detail.total_latency_ms ?? null,
-    totalTokens: detail.total_tokens ?? 0,
-    estimatedCostCny: detail.estimated_cost_cny ?? 0,
-    traces,
-    stepCount: traces.length,
-    llmCallCount: llmCount,
-    errorMessage: detail.error_message ?? null,
-    auditStage: detail.status === "RUNNING" && units.length > 0 ? "synthesizing" : null,
-  };
-}
-
-function reduceEvent(
-  prev: VerifyStoreState,
-  event: string,
-  p: Record<string, unknown>,
-): Partial<VerifyStoreState> {
-  if (event === "run_created") {
-    return {
-      runId: String(p.run_id ?? prev.runId ?? ""),
-      status: "RUNNING",
-      startedAtMs: prev.startedAtMs ?? Date.now(),
-    };
-  }
-  if (event === "intent_routed") {
-    const intent = typeof p.routed_intent === "string" ? p.routed_intent : null;
-    return {
-      routedIntent: intent,
-      routerMethod: typeof p.router_method === "string" ? p.router_method : null,
-      directReply: typeof p.direct_reply === "string" ? p.direct_reply : null,
-      ...(intent === "CHITCHAT" ? { units: [] } : {}),
-    };
-  }
-  if (event === "decomposed") {
-    const rawUnits = Array.isArray(p.units) ? p.units : [];
-    const units: LiveUnitState[] = rawUnits.map((u, idx) => {
-      const obj = u as Record<string, unknown>;
-      return {
-        item_id: String(obj.item_id ?? idx),
-        seq_no: Number(obj.seq_no ?? idx + 1),
-        item_text: String(obj.item_text ?? ""),
-        item_type: String(obj.item_type ?? "claim"),
-        stage: "pending",
-      };
-    });
-    const skipped = Array.isArray(p.skipped_sentences)
-      ? (p.skipped_sentences as SkippedSentence[])
-      : [];
-    return { units, skippedSentences: skipped };
-  }
-  if (event === "unit_status") {
-    const itemId = String(p.item_id ?? "");
-    const stage = (p.stage as UnitStage) || "retrieving_r1";
-    const units = prev.units.map((u) =>
-      u.item_id === itemId && u.stage !== "done"
-        ? {
-            ...u,
-            stage,
-            original_query: (p.original_query as string | null | undefined) ?? u.original_query,
-            rewritten_query: (p.rewritten_query as string | null | undefined) ?? u.rewritten_query,
-            rerank_top_score:
-              typeof p.rerank_top_score === "number" ? p.rerank_top_score : u.rerank_top_score,
-          }
-        : u,
-    );
-    return { units };
-  }
-  if (event === "unit_verified") {
-    const itemId = String(p.item_id ?? "");
-    const found = prev.units.some((u) => u.item_id === itemId);
-    const updated: LiveUnitState = {
-      ...(found ? prev.units.find((u) => u.item_id === itemId)! : {
-        item_id: itemId,
-        seq_no: Number(p.seq_no ?? prev.units.length + 1),
-        item_text: String(p.item_text ?? ""),
-        item_type: String(p.item_type ?? "claim"),
-      }),
-      stage: "done",
-      verdict: typeof p.verdict === "string" ? p.verdict : null,
-      conflict_type: (p.conflict_type as string | null | undefined) ?? null,
-      conflict_point: (p.conflict_point as string | null | undefined) ?? null,
-      doc_stances: Array.isArray(p.doc_stances)
-        ? (p.doc_stances as LiveUnitState["doc_stances"])
-        : [],
-      rationale: typeof p.rationale === "string" ? p.rationale : "",
-      duration_ms: typeof p.duration_ms === "number" ? p.duration_ms : null,
-    };
-    const units = found
-      ? prev.units.map((u) => (u.item_id === itemId ? updated : u))
-      : [...prev.units, updated];
-    return { units };
-  }
-  if (event === "audit_status") {
-    return {
-      auditStage: (p.stage as AuditStage) ?? null,
-      revisionNo: Number(p.revision_no ?? 0),
-      auditNote: typeof p.note === "string" ? p.note : "",
-    };
-  }
-  if (event === "completed") {
-    return {
-      status: "COMPLETED",
-      auditStage: null,
-      overallVerdict: typeof p.overall_verdict === "string" ? p.overall_verdict : null,
-      finalAnswer: typeof p.final_answer === "string" ? p.final_answer : "",
-      citations: Array.isArray(p.citations) ? (p.citations as CitationSnapshot[]) : [],
-      auditPassed: typeof p.audit_passed === "boolean" ? p.audit_passed : null,
-      revisionCount: Number(p.revision_count ?? 0),
-      summaryCounts: (p.summary_counts as Record<string, number>) || {},
-      totalLatencyMs: typeof p.total_latency_ms === "number" ? p.total_latency_ms : null,
-      totalTokens: Number(p.total_tokens ?? 0),
-      estimatedCostCny: Number(p.estimated_cost_cny ?? 0),
-      stepCount: Number(p.step_count ?? prev.stepCount),
-      llmCallCount: Number(p.llm_call_count ?? prev.llmCallCount),
-    };
-  }
-  if (event === "cancelled") {
-    return { status: "CANCELLED", auditStage: null };
-  }
-  if (event === "error") {
-    return {
-      status: "FAILED",
-      auditStage: null,
-      errorCode: typeof p.error_code === "string" ? p.error_code : "ERROR",
-      errorMessage: typeof p.message === "string" ? p.message : "核查执行失败。",
-      retryable: Boolean(p.retryable),
-    };
-  }
-  return {};
-}
+let loadSeq = 0;
+let streamSeq = 0;
+let pollSeq = 0;
+let pendingSeq = 0;
+let streamingTempId: string | null = null;
+let pendingQueue: Array<{
+  event: string;
+  runId: string;
+  payload: Record<string, unknown>;
+  onCreated?: OnCreatedFn;
+}> = [];
 
 function clearTimers() {
   if (pollTimer !== null) {
@@ -287,8 +116,34 @@ function clearTimers() {
   }
 }
 
+function mirrorOf(turn: TurnState | undefined) {
+  if (!turn) return emptyMirror;
+  return { ...turn };
+}
+
+function findStreamTargetIndex(turns: TurnState[], eventRunId: string): number {
+  if (streamingTempId) {
+    const tmpIdx = turns.findIndex((t) => t.runId === streamingTempId);
+    if (tmpIdx >= 0) return tmpIdx;
+  }
+  if (eventRunId) {
+    const byId = turns.findIndex((t) => t.runId === eventRunId);
+    if (byId >= 0) return byId;
+  }
+  return turns.length - 1;
+}
+
+function upsertTurn(turns: TurnState[], nextTurn: TurnState): TurnState[] {
+  const idx = turns.findIndex((t) => t.runId === nextTurn.runId);
+  if (idx >= 0) {
+    const copy = [...turns];
+    copy[idx] = nextTurn;
+    return sortTurns(copy);
+  }
+  return sortTurns([...turns, nextTurn]);
+}
 export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
-  ...initialData,
+  ...initialSession,
 
   flushPendingEvents: () => {
     if (rafId !== null && typeof cancelAnimationFrame === "function") {
@@ -298,23 +153,61 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
     if (pendingQueue.length === 0) return;
     const batch = pendingQueue;
     pendingQueue = [];
-    let createdId: string | null = null;
-    let createdCb: ((id: string) => void) | undefined;
+    let created: { runId: string; sessionId: string | null; cb: OnCreatedFn } | null = null;
     set((state) => {
-      let next: VerifyStoreState = state;
+      let turns = state.turns;
+      let sessionId = state.sessionId;
+      let activeRunId = state.activeRunId;
+      let latestIdx = -1;
       for (const item of batch) {
-        const patch = reduceEvent(next, item.event, item.payload);
-        next = { ...next, ...patch };
-        if (item.event === "run_created" && next.runId && item.onCreated) {
-          createdId = next.runId;
-          createdCb = item.onCreated;
+        const p = item.payload;
+        if (item.event === "run_created" && typeof p.session_id === "string") {
+          sessionId = p.session_id;
+        }
+        let idx = findStreamTargetIndex(turns, item.runId);
+        if (idx < 0) {
+          const rid = String(p.run_id ?? item.runId ?? `run-${++pendingSeq}`);
+          const synthetic = createEmptyTurn(
+            state.lastRequest ?? {
+              user_input: state.userInput,
+              model_preset: state.modelPreset,
+              pipeline_mode: state.pipelineMode,
+              use_cache: true,
+            },
+            rid,
+            typeof p.turn_index === "number" ? p.turn_index : 1,
+          );
+          turns = [...turns, synthetic];
+          idx = turns.length - 1;
+        }
+        const prevTurn = turns[idx];
+        const nextTurn = reduceTurnEvent(prevTurn, item.event, p);
+        turns = [...turns];
+        turns[idx] = nextTurn;
+        latestIdx = idx;
+        if (item.event === "run_created") {
+          streamingTempId = null;
+          activeRunId = nextTurn.runId;
+          if (item.onCreated) {
+            created = { runId: nextTurn.runId, sessionId, cb: item.onCreated };
+          }
+        } else if (
+          item.event === "completed" ||
+          item.event === "cancelled" ||
+          item.event === "error"
+        ) {
+          if (activeRunId === nextTurn.runId) activeRunId = null;
         }
       }
-      return next;
+      const mirror = latestIdx >= 0 ? mirrorOf(turns[latestIdx]) : mirrorOf(turns[turns.length - 1]);
+      return { ...state, ...mirror, sessionId, activeRunId, turns };
     });
-    if (createdId && createdCb) createdCb(createdId);
+    if (created) {
+      const c: { runId: string; sessionId: string | null; cb: OnCreatedFn } = created;
+      if (c.sessionId) c.cb(c.runId, c.sessionId);
+      else c.cb(c.runId);
+    }
   },
-
   applySseEvent: (eventName, rawData, onCreated) => {
     let parsed: SseEnvelope;
     try {
@@ -323,7 +216,12 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
       return;
     }
     const payload = (parsed?.payload ?? {}) as Record<string, unknown>;
-    pendingQueue.push({ event: eventName, payload, onCreated });
+    pendingQueue.push({
+      event: eventName,
+      runId: String(parsed?.run_id ?? payload.run_id ?? ""),
+      payload,
+      onCreated,
+    });
     const immediate =
       eventName === "run_created" ||
       eventName === "completed" ||
@@ -334,37 +232,60 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
       return;
     }
     if (rafId === null) {
-      rafId = requestAnimationFrame(() => {
-        get().flushPendingEvents();
-      });
+      rafId = requestAnimationFrame(() => get().flushPendingEvents());
     }
   },
 
   startRun: async (req, onCreated) => {
-    loadRunSeq++;
+    loadSeq++;
+    const myStreamSeq = ++streamSeq;
     get().stopPolling();
     abortCtrl?.abort();
     pendingQueue = [];
-    abortCtrl = new AbortController();
+    const myCtrl = new AbortController();
+    abortCtrl = myCtrl;
+    const prev = get();
+    const appendMode = Boolean(req.session_id && prev.sessionId === req.session_id);
+    const maxTurn = appendMode ? prev.turns.reduce((m, t) => Math.max(m, t.turnIndex), 0) : 0;
+    const tempId = `__pending__${++pendingSeq}`;
+    streamingTempId = tempId;
+    const newTurn = createEmptyTurn(req, tempId, maxTurn + 1);
+    const nextTurns = appendMode ? [...prev.turns, newTurn] : [newTurn];
     set({
-      ...initialData,
-      status: "STARTING",
+      ...(appendMode ? prev : initialSession),
+      ...mirrorOf(newTurn),
+      sessionId: appendMode ? prev.sessionId : (req.session_id ?? null),
+      projectId: req.project_id ?? (appendMode ? prev.projectId : null),
+      turns: nextTurns,
+      activeRunId: tempId,
       lastRequest: req,
-      userInput: req.user_input,
-      selectedDocIds: req.selected_doc_ids ?? null,
-      modelPreset: req.model_preset ?? "balanced",
-      singleModelId: req.single_model_id ?? null,
-      pipelineMode: req.pipeline_mode ?? "full",
-      startedAtMs: Date.now(),
       sseConnected: true,
+      sessionError: null,
     });
+    const patchActiveTurn = (patch: Partial<TurnState>) => {
+      set((state) => {
+        const idx = findStreamTargetIndex(state.turns, state.activeRunId || "");
+        if (idx < 0) return { ...state, ...patch, sseConnected: false, activeRunId: null };
+        const updated: TurnState = { ...state.turns[idx], ...patch };
+        const turns = [...state.turns];
+        turns[idx] = updated;
+        return {
+          ...state,
+          ...mirrorOf(updated),
+          turns,
+          sseConnected: false,
+          activeRunId: updated.status === "RUNNING" ? updated.runId : null,
+        };
+      });
+    };
     try {
       const resp = await fetch("/api/verify/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(req),
-        signal: abortCtrl.signal,
+        signal: myCtrl.signal,
       });
+      if (myStreamSeq !== streamSeq) return;
       if (!resp.ok || !resp.body) {
         let msg = `请求失败（HTTP ${resp.status}）`;
         let code = `HTTP_${resp.status}`;
@@ -373,66 +294,87 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
           msg = extractApiError(errJson, msg);
           if (errJson?.error_code) code = String(errJson.error_code);
         } catch { /* ignore */ }
-        set({
+        if (myStreamSeq !== streamSeq) return;
+        patchActiveTurn({
           status: "FAILED",
           errorCode: code,
           errorMessage: msg,
           retryable: resp.status === 429 || resp.status >= 502,
-          sseConnected: false,
         });
+        streamingTempId = null;
         return;
       }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       const parser = createParser({
         onEvent: (ev: EventSourceMessage) => {
+          if (myStreamSeq !== streamSeq) return;
           get().applySseEvent(ev.event || "message", ev.data, onCreated);
         },
       });
       while (true) {
         const { done, value } = await reader.read();
+        if (myStreamSeq !== streamSeq) return;
         if (done) break;
         parser.feed(decoder.decode(value, { stream: true }));
       }
+      if (myStreamSeq !== streamSeq) return;
       const tail = decoder.decode();
       if (tail) parser.feed(tail);
       get().flushPendingEvents();
       set({ sseConnected: false });
       const st = get();
       if (st.status === "COMPLETED" && st.runId) {
-        // Hydrate traces and backfilled doc_stances[].cite_index silently.
         void get().loadRun(st.runId, { silent: true });
       } else if (st.status === "RUNNING" && st.runId) {
         get().resumePolling(st.runId);
       } else if (st.status === "STARTING") {
-        set({
+        patchActiveTurn({
           status: "FAILED",
           errorCode: "STREAM_ENDED_EARLY",
           errorMessage: "核查连接提前断开，请重试。",
           retryable: true,
         });
       }
+      streamingTempId = null;
     } catch (err) {
+      if (myStreamSeq !== streamSeq) return;
+      streamingTempId = null;
       if ((err as Error)?.name === "AbortError") {
         set({ sseConnected: false });
         return;
       }
-      set({
+      patchActiveTurn({
         status: "FAILED",
         errorCode: "NETWORK_ERROR",
         errorMessage: "连接中断，请检查服务是否运行后重试。",
         retryable: true,
-        sseConnected: false,
       });
     }
   },
 
-  cancelRun: async () => {
-    const id = get().runId;
+  cancelRun: async (targetRunId) => {
+    const id = targetRunId || get().activeRunId || get().runId;
+    streamSeq++;
     abortCtrl?.abort();
+    abortCtrl = null;
+    streamingTempId = null;
     get().stopPolling();
-    if (!id) {
-      set({ status: "CANCELLED", sseConnected: false });
+    const markCancelled = () => {
+      set((state) => {
+        if (!id) return { ...state, status: "CANCELLED", sseConnected: false, activeRunId: null };
+        const idx = state.turns.findIndex((t) => t.runId === id);
+        if (idx < 0) {
+          return { ...state, status: "CANCELLED", auditStage: null, sseConnected: false, activeRunId: null };
+        }
+        const updated: TurnState = { ...state.turns[idx], status: "CANCELLED", auditStage: null };
+        const turns = [...state.turns];
+        turns[idx] = updated;
+        return { ...state, ...mirrorOf(updated), turns, sseConnected: false, activeRunId: null };
+      });
+    };
+    if (!id || id.startsWith("__pending__")) {
+      markCancelled();
       return;
     }
     try {
@@ -440,75 +382,139 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
         params: { path: { run_id: id } },
       });
     } catch { /* ignore */ }
-    set({ status: "CANCELLED", auditStage: null, sseConnected: false });
+    markCancelled();
   },
 
   abortActiveStream: () => {
+    streamSeq++;
     abortCtrl?.abort();
     abortCtrl = null;
+    streamingTempId = null;
     pendingQueue = [];
     if (rafId !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    set({ sseConnected: false });
+    set({ sseConnected: false, activeRunId: null });
+  },
+
+  loadSession: async (sessionId, opts) => {
+    const seq = ++loadSeq;
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      get().stopPolling();
+      if (get().sessionId !== sessionId && get().sseConnected) {
+        get().abortActiveStream();
+      }
+      set({ loadingSession: true, sessionError: null });
+    }
+    const { data, error, response } = await apiClient.GET("/api/sessions/{session_id}", {
+      params: { path: { session_id: sessionId } },
+    });
+    if (seq !== loadSeq) return;
+    if (error || !data) {
+      if (silent) return;
+      set({
+        loadingSession: false,
+        sessionError: extractApiError(
+          error,
+          response.status === 404 ? "会话不存在或已删除。" : "加载会话失败。",
+        ),
+        errorCode: response.status === 404 ? "SESSION_NOT_FOUND" : `HTTP_${response.status}`,
+      });
+      return;
+    }
+    const prev = get();
+    const prevMap = new Map(prev.sessionId === sessionId ? prev.turns.map((t) => [t.runId, t]) : []);
+    const turns = sortTurns((data.turns || []).map((d) => {
+      const mapped = mapDetailToTurn(d);
+      return silent ? mergeHydratedTurn(prevMap.get(mapped.runId), mapped) : mapped;
+    }));
+    const running = turns.find((t) => t.status === "RUNNING");
+    const focusTurn = running ?? turns[turns.length - 1];
+    set({
+      sessionId: data.session_id,
+      title: data.title,
+      projectId: data.project_id ?? null,
+      turns,
+      activeRunId: running?.runId ?? null,
+      loadingSession: false,
+      sessionError: null,
+      ...mirrorOf(focusTurn),
+    });
   },
 
   loadRun: async (runId, opts) => {
-    const seq = ++loadRunSeq;
+    const seq = ++loadSeq;
     const silent = Boolean(opts?.silent);
     const { data, error, response } = await apiClient.GET("/api/runs/{run_id}", {
       params: { path: { run_id: runId } },
     });
-    if (seq !== loadRunSeq) return;
+    if (seq !== loadSeq) return;
     if (error || !data) {
       if (silent) return;
       set({
         status: "FAILED",
         errorCode: response.status === 404 ? "RUN_NOT_FOUND" : `HTTP_${response.status}`,
-        errorMessage: extractApiError(error, response.status === 404 ? "核查记录不存在。" : "加载报告失败。"),
+        errorMessage: extractApiError(
+          error,
+          response.status === 404 ? "核查记录不存在。" : "加载报告失败。",
+        ),
       });
       return;
     }
-    const patch = mapDetailToPatch(data);
+    const mapped = mapDetailToTurn(data);
     if (silent) {
       const prev = get();
-      if (prev.runId !== runId) return;
-      const prevById = new Map(prev.units.map((u) => [u.item_id, u]));
-      const mergedUnits = (patch.units || []).map((u) => {
-        const old = prevById.get(u.item_id);
-        return old
-          ? {
-              ...u,
-              original_query: old.original_query,
-              rewritten_query: old.rewritten_query,
-              rerank_top_score: old.rerank_top_score,
-              duration_ms: old.duration_ms,
-            }
-          : u;
-      });
+      const existing = prev.turns.find((t) => t.runId === runId);
+      if (prev.runId !== runId && !existing) return;
+      const merged = mergeHydratedTurn(existing, mapped);
+      const turns = upsertTurn(prev.turns, merged);
       set({
-        ...patch,
-        units: mergedUnits,
-        stepCount: patch.stepCount || prev.stepCount,
-        llmCallCount: patch.llmCallCount || prev.llmCallCount,
+        ...prev,
+        ...(prev.runId === runId ? mirrorOf(merged) : {}),
+        sessionId: prev.sessionId ?? data.session_id ?? null,
+        projectId: prev.projectId ?? data.project_id ?? null,
+        turns,
       });
       return;
     }
-    set(patch);
+    set({
+      ...mirrorOf(mapped),
+      sessionId: data.session_id ?? null,
+      projectId: data.project_id ?? null,
+      turns: [mapped],
+      activeRunId: mapped.status === "RUNNING" ? mapped.runId : null,
+      sessionError: null,
+    });
   },
-
   resumePolling: (runId) => {
     get().stopPolling();
+    const myPollSeq = ++pollSeq;
     set({ pollingActive: true });
     const tick = async () => {
-      if (!get().pollingActive) return;
+      if (myPollSeq !== pollSeq || !get().pollingActive) return;
       const { data, error } = await apiClient.GET("/api/runs/{run_id}", {
         params: { path: { run_id: runId } },
       });
-      if (!get().pollingActive) return;
+      if (myPollSeq !== pollSeq || !get().pollingActive) return;
       if (!error && data) {
-        set(mapDetailToPatch(data));
+        const curSession = get().sessionId;
+        if (curSession && data.session_id && data.session_id !== curSession) {
+          set({ pollingActive: false });
+          return;
+        }
+        const mapped = mapDetailToTurn(data);
+        set((state) => {
+          const turns = upsertTurn(state.turns, mapped);
+          const isFocus = state.runId === runId || state.activeRunId === runId || state.turns.length <= 1;
+          return {
+            ...state,
+            ...(isFocus ? mirrorOf(mapped) : {}),
+            turns,
+            activeRunId: mapped.status === "RUNNING" ? mapped.runId : (state.activeRunId === runId ? null : state.activeRunId),
+          };
+        });
         if (data.status !== "RUNNING") {
           set({ pollingActive: false });
           return;
@@ -520,6 +526,7 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
   },
 
   stopPolling: () => {
+    pollSeq++;
     if (pollTimer !== null) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -528,11 +535,14 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
   },
 
   reset: () => {
-    loadRunSeq++;
+    loadSeq++;
+    streamSeq++;
+    pollSeq++;
     clearTimers();
     abortCtrl?.abort();
     abortCtrl = null;
+    streamingTempId = null;
     pendingQueue = [];
-    set({ ...initialData });
+    set({ ...initialSession });
   },
 }));

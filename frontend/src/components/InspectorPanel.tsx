@@ -9,11 +9,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { TraceWaterfall } from "./TraceWaterfall";
 
 interface InspectorPanelProps {
+  runId?: string | null;
   citations: CitationSnapshot[];
   traces: TraceDetailItem[];
 }
 
-export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
+export function InspectorPanel({ runId, citations, traces }: InspectorPanelProps) {
   const {
     inspectorOpen,
     inspectorTab,
@@ -105,6 +106,7 @@ export function InspectorPanel({ citations, traces }: InspectorPanelProps) {
     const c = citations[idx];
     if (!c) return;
     openCitation({
+      runId: runId ?? inspectorTarget?.runId ?? null,
       docId: c.doc_id,
       evId: c.ev_id,
       citeIndex: c.cite_index,

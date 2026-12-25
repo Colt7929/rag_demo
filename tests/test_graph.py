@@ -428,7 +428,7 @@ async def test_cove_history_and_symbol_isolation_and_mode_gated_suggestions() ->
 
     cand = RetrievedCandidate(
         ev_id="D1_P001_S001", doc_id="d1", doc_name="a.pdf",
-        doc_version="2023", effective_date=None, section_title=None,
+        doc_version="2023", effective_date="2023-09-01", section_title=None,
         page_no=1, content="本科基本修业年限为4年。", rerank_score=0.92,
     )
     ret = FakeRetriever(RetrievalResult(candidates=[cand], trace_candidates=[cand], top_score=0.92, available_doc_count=1))
@@ -450,6 +450,7 @@ async def test_cove_history_and_symbol_isolation_and_mode_gated_suggestions() ->
             "temporal_version", "numeric_scope", "factual_opposite",
         ):
             assert enum_tok not in seen_prompts[isolated]
+    assert "(a.pdf 2023 2023-09-01)" in seen_prompts["faithfulness_auditor"]
     assert "### 核查结论（定向修订）" not in seen_prompts["faithfulness_auditor"]
     assert not res_full.final_answer.startswith("### 核查结论（定向修订）")
     assert "PDF/API" in res_full.final_answer
