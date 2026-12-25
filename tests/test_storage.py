@@ -289,3 +289,52 @@ def test_history_turns_and_stale_running_recovery_pg() -> None:
         s.delete(sess)
         s.commit()
     engine.dispose()
+
+
+def test_insert_chunks_with_nul_control_bytes_pg() -> None:
+    from src.core.retrieval.chunker import chunk_document
+    from src.core.retrieval.parser import parse_document
+
+    url = _get_test_db_url()
+    engine = create_db_engine(url)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+    except Exception as exc:
+        engine.dispose()
+        if os.getenv("REQUIRE_PG") == "1":
+            raise AssertionError(f"PostgreSQL required but unavailable at {url}: {exc}") from exc
+        pytest.skip(f"PostgreSQL unavailable at {url}: {exc}")
+
+    init_db(engine)
+    raw = "# 特性\x00标题\n\nIWR1843AOP\x00支持 76GHz\x07 至 81GHz\x0c，结温 -40 至 125°C。\n".encode("utf-8")
+    parsed = parse_document(raw, "md")
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    with SessionLocal() as s:
+        doc = Document(
+            filename="nul_test.md",
+            file_type="md",
+            sha256=f"nul_{uuid.uuid4().hex}"[:64],
+            status="INDEXING",
+            char_count=parsed.char_count,
+        )
+        s.add(doc)
+        s.flush()
+        parents, evs = chunk_document(doc.doc_seq, parsed)
+        for p in parents:
+            s.add(ParentChunk(
+                parent_id=p.parent_id, doc_id=doc.doc_id, section_title=p.section_title,
+                page_no=p.page_no, chunk_order=p.chunk_order, content=p.content,
+                char_start=p.char_start, char_end=p.char_end,
+            ))
+        s.flush()
+        for e in evs:
+            s.add(EvidenceChunk(
+                ev_id=e.ev_id, parent_id=e.parent_id, doc_id=doc.doc_id,
+                rel_start=e.rel_start, rel_end=e.rel_end, content=e.content,
+            ))
+        s.commit()
+        assert evs and "\x00" not in evs[0].content
+        s.delete(doc)
+        s.commit()
+    engine.dispose()

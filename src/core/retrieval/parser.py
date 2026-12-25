@@ -12,6 +12,7 @@ from pypdf.errors import PdfReadError
 
 ALLOWED_EXTENSIONS = {"md", "txt", "pdf"}
 
+_UNSAFE_TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\uf000-\uf8ff]")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _CHAPTER_RE = re.compile(
     r"^(第[一二三四五六七八九十百0-9]+[章节部分][^\n。！？；，,：:.!?;]{0,30}|"
@@ -63,7 +64,7 @@ def normalize_text(raw: str) -> str:
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u3000", " ").replace("\xa0", " ").replace("\t", " ")
     text = text.replace("\ufeff", "")
-    text = re.sub(r"[\uf000-\uf8ff]", "", text)
+    text = _UNSAFE_TEXT_RE.sub("", text)
     lines = [re.sub(r"[ ]{2,}", " ", ln).strip() for ln in text.split("\n")]
 
     paragraphs: list[str] = []
@@ -173,7 +174,7 @@ def parse_document(
         raise
     except (PdfReadError, ValueError, KeyError, OSError) as exc:
         raise DocumentParseError(f"PDF 解析失败（可能已损坏或受加密保护）: {exc}") from exc
-    non_ws = sum(len(re.sub(r"\s+", "", p)) for p in raw_pages)
+    non_ws = sum(len(re.sub(r"\s+", "", _UNSAFE_TEXT_RE.sub("", p))) for p in raw_pages)
     avg_chars = non_ws / page_count
     if avg_chars < min_pdf_chars_per_page:
         raise ScannedPDFError(avg_chars_per_page=avg_chars, page_count=page_count)

@@ -135,3 +135,14 @@ def test_normalize_text_strips_pdf_private_use_chars() -> None:
     norm = normalize_text(raw)
     assert norm == "总学分要求160学分。实践环节32学分。"
     assert not any(0xF000 <= ord(ch) <= 0xF8FF for ch in norm)
+
+
+def test_normalize_text_strips_nul_control_and_surrogates() -> None:
+    raw = "A\x00B\x07C\x0cD\ud800E\uf06eF\tG\nH\r\nI"
+    norm = normalize_text(raw)
+    assert "\x00" not in norm
+    assert "\x07" not in norm
+    assert "\x0c" not in norm
+    assert "\ud800" not in norm
+    assert "\uf06e" not in norm
+    assert "ABCDEF G H I" == norm

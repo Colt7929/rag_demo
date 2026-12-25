@@ -254,13 +254,16 @@ class TriStore:
         project_id: Optional[uuid.UUID] = None,
     ) -> tuple[uuid.UUID, list[ParentChunkData], list[EvidenceChunkData]]:
         """Phase 1: Persist document (INDEXING) and 3-level chunks to PG."""
+        clean_filename = filename.replace("\x00", "")
+        clean_version = doc_version.replace("\x00", "") if doc_version is not None else None
+        clean_date = effective_date.replace("\x00", "") if effective_date is not None else None
         with self._sf() as session:
             doc = Document(
-                filename=filename,
+                filename=clean_filename,
                 file_type=file_type,
                 sha256=sha256,
-                doc_version=doc_version,
-                effective_date=effective_date,
+                doc_version=clean_version,
+                effective_date=clean_date,
                 project_id=project_id,
                 status="INDEXING",
                 index_stage="chunking",
