@@ -8,6 +8,7 @@ import json
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,19 +16,26 @@ from fastapi import Depends, FastAPI, File, Form, Query, Request, Response, Uplo
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.api.schemas import (
     CancelResponse,
     ChunkListResponse,
     DocumentItem,
+    DocumentUpdateRequest,
     DocumentUploadResponse,
     EvidenceContextResponse,
     HealthResponse,
     ModelInfoItem,
     ModelsResponse,
+    ProjectCreateRequest,
+    ProjectItem,
+    ProjectUpdateRequest,
     RunDetailResponse,
     RunSummaryItem,
+    SessionDetailResponse,
+    SessionSummaryItem,
     VerifyStreamRequest,
 )
 from src.config import get_settings
@@ -45,13 +53,27 @@ from src.core.retrieval.parser import (
 from src.core.retrieval.retriever import HybridRetriever
 from src.core.retrieval.store import TriStore
 from src.storage.database import get_session_factory, init_db
-from src.storage.models import ClaimVerdict, Document, ExecutionTrace, VerificationRun
+from src.storage.models import (
+    ClaimVerdict,
+    ConversationSession,
+    Document,
+    ExecutionTrace,
+    Project,
+    VerificationRun,
+)
 from src.storage.repositories import (
     compute_summary_counts,
     get_document_chunks,
+    get_document_item,
     get_evidence_context,
+    get_next_turn_index,
     get_ready_doc_ids,
+    get_ready_doc_ids_for_project,
+    has_running_run_in_session,
     list_documents,
+    list_projects,
+    list_sessions,
+    make_session_title,
 )
 
 
@@ -79,6 +101,62 @@ def _parse_uuid(raw: str) -> Optional[uuid.UUID]:
         return None
 
 
+def _parse_project_filter(
+    raw: Optional[str],
+) -> tuple[Optional[uuid.UUID], bool, Optional[JSONResponse]]:
+    if not raw:
+        return None, False, None
+    if raw == "unassigned":
+        return None, True, None
+    parsed = _parse_uuid(raw)
+    if parsed is None:
+        return None, False, _json_error(422, "INVALID_PROJECT_ID", "无效的项目 ID。")
+    return parsed, False, None
+
+
+def _resolve_project_ref(
+    db: Session, raw: Optional[str]
+) -> tuple[Optional[uuid.UUID], Optional[JSONResponse]]:
+    if raw is None:
+        return None, None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    parsed = _parse_uuid(cleaned)
+    if parsed is None:
+        return None, _json_error(422, "INVALID_PROJECT_ID", "无效的项目 ID。")
+    if db.get(Project, parsed) is None:
+        return None, _json_error(404, "PROJECT_NOT_FOUND", "所属项目不存在。")
+    return parsed, None
+
+
+def _release_active_run(
+    state: AppState, run_id: str, session_id: Optional[uuid.UUID]
+) -> None:
+    if session_id is not None:
+        sid = str(session_id)
+        if state.active_sessions.get(sid) == run_id:
+            state.active_sessions.pop(sid, None)
+    task = state.active_runs.get(run_id)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _to_doc_item(row: dict[str, Any]) -> DocumentItem:
+    pid = row.get("project_id")
+    return DocumentItem(
+        **{
+            **row,
+            "doc_id": str(row["doc_id"]),
+            "project_id": str(pid) if pid is not None else None,
+        }
+    )
+
+
+def _to_project_item(row: dict[str, Any]) -> ProjectItem:
+    return ProjectItem(**{**row, "project_id": str(row["project_id"])})
+
+
 class AppState:
     def __init__(
         self,
@@ -96,6 +174,7 @@ class AppState:
         self.gateway = gateway
         self.run_timeout_s = run_timeout_s if run_timeout_s is not None else settings.run_timeout_s
         self.active_runs: dict[str, asyncio.Task[Any]] = {}
+        self.active_sessions: dict[str, str] = {}
         self.bg_tasks: set[asyncio.Task[Any]] = set()
         self.run_queues: dict[str, asyncio.Queue[Optional[tuple[str, dict[str, Any]]]]] = {}
 
@@ -159,10 +238,75 @@ def create_app(
         finally:
             session.close()
 
+    _register_project_routes(app, state, _get_session)
     _register_document_routes(app, state, _get_session)
+    _register_session_routes(app, state, _get_session)
     _register_verify_and_run_routes(app, state, _get_session)
     _register_system_and_static_routes(app, state)
     return app
+
+
+def _register_project_routes(app: FastAPI, _state: AppState, get_db) -> None:
+    @app.get("/api/projects", response_model=list[ProjectItem])
+    def get_projects(db: Session = Depends(get_db)):
+        return [_to_project_item(r) for r in list_projects(db)]
+
+    @app.post("/api/projects", response_model=ProjectItem, status_code=201)
+    def create_project(body: ProjectCreateRequest, db: Session = Depends(get_db)):
+        name = body.name.strip()
+        if not name:
+            return _json_error(422, "INVALID_PROJECT_NAME", "项目名称不能为空。")
+        if db.execute(select(Project).where(Project.name == name)).scalar_one_or_none() is not None:
+            return _json_error(409, "DUPLICATE_PROJECT", f"项目“{name}”已存在。")
+        desc = body.description.strip() if body.description is not None else None
+        proj = Project(name=name, description=desc or None)
+        db.add(proj)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return _json_error(409, "DUPLICATE_PROJECT", f"项目“{name}”已存在。")
+        row = list_projects(db, project_id=proj.project_id)[0]
+        return _to_project_item(row)
+
+    @app.patch("/api/projects/{project_id}", response_model=ProjectItem)
+    def update_project(project_id: str, body: ProjectUpdateRequest, db: Session = Depends(get_db)):
+        parsed = _parse_uuid(project_id)
+        proj = db.get(Project, parsed) if parsed is not None else None
+        if proj is None:
+            return _json_error(404, "PROJECT_NOT_FOUND", "项目不存在。")
+        fields = body.model_fields_set
+        if "name" in fields:
+            if body.name is None:
+                return _json_error(422, "INVALID_PROJECT_NAME", "项目名称不能为空。")
+            name = body.name.strip()
+            if not name:
+                return _json_error(422, "INVALID_PROJECT_NAME", "项目名称不能为空。")
+            dup = db.execute(
+                select(Project).where(Project.name == name, Project.project_id != proj.project_id)
+            ).scalar_one_or_none()
+            if dup is not None:
+                return _json_error(409, "DUPLICATE_PROJECT", f"项目“{name}”已存在。")
+            proj.name = name
+        if "description" in fields:
+            desc = body.description.strip() if body.description is not None else None
+            proj.description = desc or None
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return _json_error(409, "DUPLICATE_PROJECT", "项目名称已存在。")
+        return _to_project_item(list_projects(db, project_id=proj.project_id)[0])
+
+    @app.delete("/api/projects/{project_id}", status_code=204)
+    def delete_project(project_id: str, db: Session = Depends(get_db)):
+        parsed = _parse_uuid(project_id)
+        proj = db.get(Project, parsed) if parsed is not None else None
+        if proj is None:
+            return _json_error(404, "PROJECT_NOT_FOUND", "项目不存在。")
+        db.delete(proj)
+        db.commit()
+        return Response(status_code=204)
 
 
 def _register_document_routes(app: FastAPI, state: AppState, get_db) -> None:
@@ -177,9 +321,13 @@ def _register_document_routes(app: FastAPI, state: AppState, get_db) -> None:
         file: UploadFile = File(...),
         doc_version: Optional[str] = Form(default=None),
         effective_date: Optional[str] = Form(default=None),
+        project_id: Optional[str] = Form(default=None),
         db: Session = Depends(get_db),
     ):
         state.ensure_initialized()
+        parsed_project_id, proj_err = _resolve_project_ref(db, project_id)
+        if proj_err is not None:
+            return proj_err
         filename = file.filename or "untitled.txt"
         ext = Path(filename).suffix.lower().lstrip(".")
         if ext not in ALLOWED_EXTENSIONS:
@@ -225,6 +373,7 @@ def _register_document_routes(app: FastAPI, state: AppState, get_db) -> None:
         doc_id, _parents, evs = state.store.create_document_record(
             filename=filename, file_type=ext, sha256=sha, parsed=parsed,
             doc_version=doc_version, effective_date=effective_date,
+            project_id=parsed_project_id,
         )
         task = asyncio.create_task(state.store.index_document(doc_id, evs))
         state.bg_tasks.add(task)
@@ -237,10 +386,39 @@ def _register_document_routes(app: FastAPI, state: AppState, get_db) -> None:
         status: Optional[str] = Query(default=None),
         sort: str = Query(default="created_at_desc"),
         q: Optional[str] = Query(default=None),
+        project_id: Optional[str] = Query(default=None),
         db: Session = Depends(get_db),
     ):
-        rows = list_documents(db, status=status, q=q, sort=sort)
-        return [DocumentItem(**{**r, "doc_id": str(r["doc_id"])}) for r in rows]
+        pid, unassigned_only, err = _parse_project_filter(project_id)
+        if err is not None:
+            return err
+        rows = list_documents(
+            db, status=status, q=q, sort=sort, project_id=pid, unassigned_only=unassigned_only
+        )
+        return [_to_doc_item(r) for r in rows]
+
+    @app.patch("/api/documents/{doc_id}", response_model=DocumentItem)
+    def update_document(doc_id: str, body: DocumentUpdateRequest, db: Session = Depends(get_db)):
+        parsed_id = _parse_uuid(doc_id)
+        doc = db.get(Document, parsed_id) if parsed_id is not None else None
+        if doc is None:
+            return _json_error(404, "DOC_NOT_FOUND", "文档不存在。")
+        fields = body.model_fields_set
+        if "project_id" in fields:
+            pid, proj_err = _resolve_project_ref(db, body.project_id)
+            if proj_err is not None:
+                return proj_err
+            doc.project_id = pid
+        if "doc_version" in fields:
+            ver = body.doc_version.strip() if body.doc_version is not None else None
+            doc.doc_version = ver or None
+        if "effective_date" in fields:
+            eff = body.effective_date.strip() if body.effective_date is not None else None
+            doc.effective_date = eff or None
+        db.commit()
+        row = get_document_item(db, parsed_id)
+        assert row is not None
+        return _to_doc_item(row)
 
     @app.delete("/api/documents/{doc_id}", status_code=204)
     async def remove_document(doc_id: str):
@@ -285,6 +463,136 @@ def _register_document_routes(app: FastAPI, state: AppState, get_db) -> None:
         return ChunkListResponse(total=total, items=items)
 
 
+def _build_run_detail_response(
+    run: VerificationRun,
+    ready_ids: set[str],
+    verdicts: list[ClaimVerdict],
+    traces: list[ExecutionTrace],
+) -> RunDetailResponse:
+    citations = [
+        {**c, "doc_deleted": str(c.get("doc_id", "")) not in ready_ids}
+        for c in (run.citations_snapshot_json or [])
+    ]
+    verdict_items = [
+        {
+            "item_id": v.item_id, "seq_no": v.seq_no, "item_text": v.item_text,
+            "item_type": v.item_type, "verdict": v.verdict,
+            "conflict_type": v.conflict_type, "conflict_point": v.conflict_point,
+            "doc_stances": [
+                {**st, "doc_deleted": str(st.get("doc_id", "")) not in ready_ids}
+                for st in (v.doc_stances_json or [])
+            ],
+            "rationale": v.rationale,
+        }
+        for v in verdicts
+    ]
+    trace_items = [
+        {
+            "trace_id": str(tr.trace_id), "step_index": tr.step_index,
+            "node_name": tr.node_name, "sub_item_id": tr.sub_item_id,
+            "round_no": tr.round_no, "started_offset_ms": tr.started_offset_ms,
+            "duration_ms": tr.duration_ms, "rerank_top_score": tr.rerank_top_score,
+            "rewritten_query": tr.rewritten_query, "top_candidates": tr.top_candidates_json,
+            "payload": tr.payload_json, "prompt_tokens": tr.prompt_tokens,
+            "completion_tokens": tr.completion_tokens,
+        }
+        for tr in traces
+    ]
+    return RunDetailResponse(
+        run_id=str(run.run_id),
+        session_id=str(run.session_id) if run.session_id is not None else None,
+        turn_index=run.turn_index,
+        project_id=str(run.project_id) if run.project_id is not None else None,
+        user_input=run.user_input, routed_intent=run.routed_intent, status=run.status,
+        error_message=run.error_message, selected_doc_ids=run.selected_doc_ids,
+        pipeline_mode=run.pipeline_mode, model_config_json=run.model_config_json,
+        skipped_sentences=run.skipped_sentences_json or [],
+        final_answer=run.final_answer,
+        suggested_questions=list(run.suggested_questions_json or []),
+        citations=citations, overall_verdict=run.overall_verdict,
+        audit_passed=run.audit_passed, revision_count=run.revision_count,
+        summary_counts=compute_summary_counts(verdicts),
+        total_latency_ms=run.total_latency_ms, total_tokens=run.total_tokens,
+        estimated_cost_cny=run.estimated_cost_cny, created_at=run.created_at,
+        verdicts=verdict_items, traces=trace_items,
+    )
+
+
+def _register_session_routes(app: FastAPI, state: AppState, get_db) -> None:
+    @app.get("/api/sessions", response_model=list[SessionSummaryItem])
+    def get_sessions(
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=30, ge=1, le=200),
+        q: Optional[str] = Query(default=None),
+        project_id: Optional[str] = Query(default=None),
+        db: Session = Depends(get_db),
+    ):
+        pid, unassigned_only, err = _parse_project_filter(project_id)
+        if err is not None:
+            return err
+        rows = list_sessions(
+            db, offset=offset, limit=limit, q=q, project_id=pid, unassigned_only=unassigned_only
+        )
+        return [
+            SessionSummaryItem(
+                **{
+                    **r,
+                    "session_id": str(r["session_id"]),
+                    "project_id": str(r["project_id"]) if r["project_id"] is not None else None,
+                }
+            )
+            for r in rows
+        ]
+
+    @app.get("/api/sessions/{session_id}", response_model=SessionDetailResponse)
+    def get_session_detail(session_id: str, db: Session = Depends(get_db)):
+        parsed = _parse_uuid(session_id)
+        sess = db.get(ConversationSession, parsed) if parsed is not None else None
+        if sess is None:
+            return _json_error(404, "SESSION_NOT_FOUND", "会话不存在。")
+        ready_ids = get_ready_doc_ids(db)
+        runs = db.execute(
+            select(VerificationRun)
+            .where(VerificationRun.session_id == parsed)
+            .order_by(VerificationRun.turn_index.asc(), VerificationRun.created_at.asc())
+        ).scalars().all()
+        rids = [r.run_id for r in runs]
+        vmap: dict[uuid.UUID, list[ClaimVerdict]] = {rid: [] for rid in rids}
+        tmap: dict[uuid.UUID, list[ExecutionTrace]] = {rid: [] for rid in rids}
+        if rids:
+            for v in db.execute(
+                select(ClaimVerdict).where(ClaimVerdict.run_id.in_(rids))
+                .order_by(ClaimVerdict.seq_no.asc())
+            ).scalars():
+                vmap[v.run_id].append(v)
+            for tr in db.execute(
+                select(ExecutionTrace).where(ExecutionTrace.run_id.in_(rids))
+                .order_by(ExecutionTrace.step_index.asc())
+            ).scalars():
+                tmap[tr.run_id].append(tr)
+        turns = [_build_run_detail_response(r, ready_ids, vmap[r.run_id], tmap[r.run_id]) for r in runs]
+        return SessionDetailResponse(
+            session_id=str(sess.session_id), title=sess.title,
+            project_id=str(sess.project_id) if sess.project_id is not None else None,
+            created_at=sess.created_at, updated_at=sess.updated_at, turns=turns,
+        )
+
+    @app.delete("/api/sessions/{session_id}", status_code=204)
+    def delete_session(session_id: str, db: Session = Depends(get_db)):
+        parsed = _parse_uuid(session_id)
+        sess = db.get(ConversationSession, parsed) if parsed is not None else None
+        if sess is None:
+            return _json_error(404, "SESSION_NOT_FOUND", "会话不存在。")
+        active_rid = state.active_sessions.pop(str(parsed), None)
+        if active_rid is not None:
+            task = state.active_runs.get(active_rid)
+            if task is not None and not task.done():
+                task.cancel()
+        db.delete(sess)
+        db.commit()
+        return Response(status_code=204)
+
+
 def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> None:
     @app.post("/api/verify/stream")
     async def verify_stream(body: VerifyStreamRequest, request: Request):
@@ -302,20 +610,46 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
         run_uuid = uuid.uuid4()
         run_id = str(run_uuid)
         with state.sf() as session:
+            req_pid, proj_err = _resolve_project_ref(session, body.project_id)
+            if proj_err is not None:
+                return proj_err
+            if body.session_id:
+                sess_uuid = _parse_uuid(body.session_id)
+                sess = session.get(ConversationSession, sess_uuid) if sess_uuid else None
+                if sess is None:
+                    return _json_error(404, "SESSION_NOT_FOUND", "会话不存在。")
+                sess_id = str(sess.session_id)
+                if sess_id in state.active_sessions or has_running_run_in_session(session, sess.session_id):
+                    return _json_error(409, "SESSION_BUSY", "该会话当前有正在执行的核查任务，请稍候或先停止。")
+                turn_index = get_next_turn_index(session, sess.session_id)
+                effective_pid = req_pid if req_pid is not None else sess.project_id
+                sess.updated_at = datetime.now(timezone.utc)
+            else:
+                effective_pid = req_pid
+                sess = ConversationSession(
+                    title=make_session_title(body.user_input), project_id=effective_pid
+                )
+                session.add(sess)
+                session.flush()
+                sess_uuid = sess.session_id
+                sess_id = str(sess_uuid)
+                turn_index = 1
+            if body.selected_doc_ids is not None:
+                resolved_doc_ids: Optional[list[str]] = list(body.selected_doc_ids)
+            elif effective_pid is not None:
+                resolved_doc_ids = get_ready_doc_ids_for_project(session, effective_pid)
+            else:
+                resolved_doc_ids = None
             session.add(
                 VerificationRun(
-                    run_id=run_uuid,
-                    user_input=body.user_input,
-                    status="RUNNING",
-                    selected_doc_ids=body.selected_doc_ids,
-                    pipeline_mode=body.pipeline_mode,
-                    model_config_json={
-                        "model_preset": body.model_preset,
-                        "single_model_id": body.single_model_id,
-                    },
+                    run_id=run_uuid, session_id=sess_uuid, turn_index=turn_index,
+                    project_id=effective_pid, user_input=body.user_input, status="RUNNING",
+                    selected_doc_ids=resolved_doc_ids, pipeline_mode=body.pipeline_mode,
+                    model_config_json={"model_preset": body.model_preset, "single_model_id": body.single_model_id},
                 )
             )
             session.commit()
+        state.active_sessions[sess_id] = run_id
 
         queue: asyncio.Queue[Optional[tuple[str, dict[str, Any]]]] = asyncio.Queue()
         state.run_queues[run_id] = queue
@@ -335,7 +669,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
             req = VerificationRequest(
                 run_id=run_id,
                 user_input=body.user_input,
-                selected_doc_ids=body.selected_doc_ids,
+                selected_doc_ids=resolved_doc_ids,
                 model_preset=body.model_preset,
                 single_model_id=body.single_model_id,
                 pipeline_mode=body.pipeline_mode,
@@ -370,6 +704,8 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 )
             finally:
                 state.active_runs.pop(run_id, None)
+                if state.active_sessions.get(sess_id) == run_id:
+                    state.active_sessions.pop(sess_id, None)
                 q = state.run_queues.get(run_id)
                 if q is not None:
                     await q.put(None)
@@ -385,7 +721,12 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 seq=seq,
                 run_id=run_id,
                 ts_offset_ms=int((time.perf_counter() - t0) * 1000),
-                payload={"run_id": run_id, "status": "RUNNING"},
+                payload={
+                    "run_id": run_id,
+                    "session_id": sess_id,
+                    "turn_index": turn_index,
+                    "status": "RUNNING",
+                },
             )
             try:
                 while True:
@@ -479,53 +820,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
             .where(ExecutionTrace.run_id == parsed_id)
             .order_by(ExecutionTrace.step_index.asc())
         ).scalars().all()
-
-        citations = [
-            {**c, "doc_deleted": str(c.get("doc_id", "")) not in ready_ids}
-            for c in (run.citations_snapshot_json or [])
-        ]
-        verdict_items = []
-        for v in verdicts:
-            stances = [
-                {**st, "doc_deleted": str(st.get("doc_id", "")) not in ready_ids}
-                for st in (v.doc_stances_json or [])
-            ]
-            verdict_items.append(
-                {
-                    "item_id": v.item_id, "seq_no": v.seq_no,
-                    "item_text": v.item_text, "item_type": v.item_type,
-                    "verdict": v.verdict, "conflict_type": v.conflict_type,
-                    "conflict_point": v.conflict_point,
-                    "doc_stances": stances, "rationale": v.rationale,
-                }
-            )
-
-        trace_items = [
-            {
-                "trace_id": str(tr.trace_id), "step_index": tr.step_index,
-                "node_name": tr.node_name, "sub_item_id": tr.sub_item_id,
-                "round_no": tr.round_no, "started_offset_ms": tr.started_offset_ms,
-                "duration_ms": tr.duration_ms, "rerank_top_score": tr.rerank_top_score,
-                "rewritten_query": tr.rewritten_query,
-                "top_candidates": tr.top_candidates_json, "payload": tr.payload_json,
-                "prompt_tokens": tr.prompt_tokens, "completion_tokens": tr.completion_tokens,
-            }
-            for tr in traces
-        ]
-        return RunDetailResponse(
-            run_id=str(run.run_id), user_input=run.user_input,
-            routed_intent=run.routed_intent, status=run.status,
-            error_message=run.error_message, selected_doc_ids=run.selected_doc_ids,
-            pipeline_mode=run.pipeline_mode, model_config_json=run.model_config_json,
-            skipped_sentences=run.skipped_sentences_json or [],
-            final_answer=run.final_answer, citations=citations,
-            overall_verdict=run.overall_verdict, audit_passed=run.audit_passed,
-            revision_count=run.revision_count,
-            summary_counts=compute_summary_counts(verdicts),
-            total_latency_ms=run.total_latency_ms, total_tokens=run.total_tokens,
-            estimated_cost_cny=run.estimated_cost_cny, created_at=run.created_at,
-            verdicts=verdict_items, traces=trace_items,
-        )
+        return _build_run_detail_response(run, ready_ids, list(verdicts), list(traces))
 
     @app.post("/api/runs/{run_id}/cancel", response_model=CancelResponse)
     async def cancel_run(run_id: str, db: Session = Depends(get_db)):
@@ -535,9 +830,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
         run = db.get(VerificationRun, parsed_id)
         if run is None:
             return _json_error(404, "RUN_NOT_FOUND", "核查记录不存在。")
-        task = state.active_runs.get(run_id)
-        if task is not None and not task.done():
-            task.cancel()
+        _release_active_run(state, run_id, run.session_id)
         if run.status == "RUNNING":
             run.status = "CANCELLED"
             db.commit()
@@ -551,6 +844,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
         run = db.get(VerificationRun, parsed_id)
         if run is None:
             return _json_error(404, "RUN_NOT_FOUND", "核查记录不存在。")
+        _release_active_run(state, run_id, run.session_id)
         db.delete(run)
         db.commit()
         return Response(status_code=204)

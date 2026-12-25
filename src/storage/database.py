@@ -70,7 +70,7 @@ def configure_database(database_url: str) -> Engine:
 
 
 def init_db(engine: Optional[Engine] = None) -> None:
-    """Create all 7 core tables idempotently."""
+    """Create all 9 core tables idempotently."""
     target = engine or get_engine()
     Base.metadata.create_all(bind=target)
 

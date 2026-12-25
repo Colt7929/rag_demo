@@ -186,6 +186,8 @@ async def test_upload_validation_chunks_and_doc_deleted(tmp_path: Path) -> None:
                     env = json.loads(line[6:])
                     run_id = env["run_id"]
                     assert lines[-2] == "event: run_created"
+                    assert env["payload"]["session_id"]
+                    assert env["payload"]["turn_index"] == 1
                     break  # Simulate early disconnect right after run_created!
 
         assert run_id is not None
@@ -197,6 +199,10 @@ async def test_upload_validation_chunks_and_doc_deleted(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.05)
         assert detail is not None and detail["status"] == "COMPLETED"
+        assert detail["session_id"] is not None
+        assert detail["turn_index"] == 1
+        assert detail["project_id"] is None
+        assert detail["suggested_questions"] == []
         assert detail["citations"][0]["doc_deleted"] is False
         ev_id = detail["citations"][0]["ev_id"]
 
@@ -276,4 +282,191 @@ async def test_explicit_cancel_and_system_endpoints(tmp_path: Path) -> None:
         assert any("event: cancelled" == line for line in lines)
         detail = (await client.get(f"/api/runs/{run_id}")).json()
         assert detail["status"] == "CANCELLED"
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_project_crud_upload_and_doc_patch(tmp_path: Path) -> None:
+    engine, app, _store = _make_test_app(tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_p = await client.post("/api/projects", json={"name": "培养方案", "description": "对比"})
+        assert r_p.status_code == 201
+        pid = r_p.json()["project_id"]
+        assert (await client.post("/api/projects", json={"name": "培养方案"})).status_code == 409
+
+        r_bad_up = await client.post(
+            "/api/documents/upload",
+            files={"file": ("x.txt", "内容足够长。" * 10, "text/plain")},
+            data={"project_id": "00000000-0000-0000-0000-000000000000"},
+        )
+        assert r_bad_up.status_code == 404
+        assert r_bad_up.json()["error_code"] == "PROJECT_NOT_FOUND"
+
+        r_up = await client.post(
+            "/api/documents/upload",
+            files={"file": ("p1.txt", "2025培养方案总学分160。".encode("utf-8") * 5, "text/plain")},
+            data={"project_id": pid, "doc_version": "v1"},
+        )
+        assert r_up.status_code == 202
+        did = r_up.json()["doc_id"]
+        for _ in range(50):
+            docs = (await client.get(f"/api/documents?project_id={pid}")).json()
+            if docs and docs[0]["status"] == "READY":
+                break
+            await asyncio.sleep(0.05)
+        assert len(docs) == 1 and docs[0]["project_id"] == pid
+        assert (await client.get("/api/documents?project_id=unassigned")).json() == []
+        assert (await client.get("/api/documents?project_id=bad-uuid")).status_code == 422
+
+        projs = (await client.get("/api/projects")).json()
+        assert projs[0]["doc_count"] == 1 and projs[0]["ready_doc_count"] == 1
+        r_ren = await client.patch(f"/api/projects/{pid}", json={"name": "本科方案"})
+        assert r_ren.status_code == 200 and r_ren.json()["name"] == "本科方案"
+        r_null_name = await client.patch(f"/api/projects/{pid}", json={"name": None})
+        assert r_null_name.status_code == 422
+        assert r_null_name.json()["error_code"] == "INVALID_PROJECT_NAME"
+        r_bad_fmt = await client.post(
+            "/api/documents/upload",
+            files={"file": ("z.txt", "内容足够长。" * 10, "text/plain")},
+            data={"project_id": "bad-uuid"},
+        )
+        assert r_bad_fmt.status_code == 422
+        assert r_bad_fmt.json()["error_code"] == "INVALID_PROJECT_ID"
+        r_bad_dp = await client.patch(f"/api/documents/{did}", json={"project_id": "bad-uuid"})
+        assert r_bad_dp.status_code == 422
+        assert r_bad_dp.json()["error_code"] == "INVALID_PROJECT_ID"
+        r_ws_dp = await client.patch(f"/api/documents/{did}", json={"project_id": "   "})
+        assert r_ws_dp.status_code == 200 and r_ws_dp.json()["project_id"] is None
+        assert (await client.patch(f"/api/documents/{did}", json={"project_id": pid})).status_code == 200
+
+        r_dp = await client.patch(
+            f"/api/documents/{did}",
+            json={"doc_version": "v2", "effective_date": "2025-09-01"},
+        )
+        assert r_dp.status_code == 200 and r_dp.json()["status"] == "READY"
+        assert r_dp.json()["doc_version"] == "v2" and r_dp.json()["effective_date"] == "2025-09-01"
+        assert r_dp.json()["project_id"] == pid
+
+        r_un = await client.patch(f"/api/documents/{did}", json={"project_id": None})
+        assert r_un.status_code == 200 and r_un.json()["project_id"] is None
+        assert len((await client.get("/api/documents?project_id=unassigned")).json()) == 1
+        assert (await client.patch(f"/api/documents/{did}", json={"project_id": pid})).status_code == 200
+
+        assert (await client.delete(f"/api/projects/{pid}")).status_code == 204
+        unassigned = (await client.get("/api/documents?project_id=unassigned")).json()
+        assert len(unassigned) == 1 and unassigned[0]["doc_id"] == did
+        assert unassigned[0]["status"] == "READY"
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    engine, app, _store = _make_test_app(tmp_path, started_event=started, gate_event=gate)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        empty_pid = (await client.post("/api/projects", json={"name": "空项目"})).json()["project_id"]
+        other_pid = (await client.post("/api/projects", json={"name": "其他项目"})).json()["project_id"]
+        r_up = await client.post(
+            "/api/documents/upload",
+            files={"file": ("o.txt", "其他文档内容总学分160。".encode("utf-8") * 5, "text/plain")},
+            data={"project_id": other_pid},
+        )
+        other_did = r_up.json()["doc_id"]
+        for _ in range(50):
+            if (await client.get("/api/documents")).json()[0]["status"] == "READY":
+                break
+            await asyncio.sleep(0.05)
+
+        async def _run_sse(payload: dict) -> dict:
+            first_env = {}
+            async with client.stream("POST", "/api/verify/stream", json=payload) as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if line.startswith("data: "):
+                        env = json.loads(line[6:])
+                        if not first_env:
+                            first_env = env["payload"]
+            return first_env
+
+        # Turn 1 scoped to EMPTY project -> selected_doc_ids MUST be [], NOT None!
+        t1_task = asyncio.create_task(
+            _run_sse({"user_input": "空项目核查？", "project_id": empty_pid})
+        )
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        sessions = (await client.get(f"/api/sessions?project_id={empty_pid}")).json()
+        assert len(sessions) == 1 and sessions[0]["turn_count"] == 1
+        sid = sessions[0]["session_id"]
+
+        # Concurrent request on same session -> 409 SESSION_BUSY
+        r_busy = await client.post(
+            "/api/verify/stream",
+            json={"user_input": "并发追问", "session_id": sid},
+        )
+        assert r_busy.status_code == 409
+        assert r_busy.json()["error_code"] == "SESSION_BUSY"
+
+        gate.set()
+        t1_meta = await asyncio.wait_for(t1_task, timeout=5.0)
+        assert t1_meta["session_id"] == sid and t1_meta["turn_index"] == 1
+        d1 = (await client.get(f"/api/runs/{t1_meta['run_id']}")).json()
+        assert d1["selected_doc_ids"] == []
+        assert d1["project_id"] == empty_pid
+
+        # Turn 2 with explicit selected_doc_ids overrides project scope
+        t2_meta = await _run_sse(
+            {"user_input": "追问", "session_id": sid, "selected_doc_ids": [other_did]}
+        )
+        assert t2_meta["turn_index"] == 2
+        d2 = (await client.get(f"/api/runs/{t2_meta['run_id']}")).json()
+        assert d2["selected_doc_ids"] == [other_did]
+
+        detail = (await client.get(f"/api/sessions/{sid}")).json()
+        assert [t["turn_index"] for t in detail["turns"]] == [1, 2]
+        assert len((await client.get("/api/sessions?q=空项目")).json()) == 1
+        assert (await client.get("/api/sessions?project_id=bad-uuid")).status_code == 422
+        assert (await client.get("/api/sessions?project_id=unassigned")).json() == []
+        r_bad_vs = await client.post(
+            "/api/verify/stream", json={"user_input": "无效项目", "project_id": "bad-uuid"}
+        )
+        assert r_bad_vs.status_code == 422
+        assert r_bad_vs.json()["error_code"] == "INVALID_PROJECT_ID"
+
+        # Cancel active run -> immediate follow-up on same session MUST succeed (no 409)
+        started.clear()
+        gate.clear()
+        t3_task = asyncio.create_task(_run_sse({"user_input": "可取消轮次", "session_id": sid}))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        runs_live = (await client.get("/api/runs")).json()
+        rid3 = [r["run_id"] for r in runs_live if r["status"] == "RUNNING"][0]
+        assert (await client.post(f"/api/runs/{rid3}/cancel")).json()["status"] == "CANCELLED"
+        t4_task = asyncio.create_task(_run_sse({"user_input": "取消后立即追问", "session_id": sid}))
+        await asyncio.sleep(0.05)
+        gate.set()
+        t4_meta = await asyncio.wait_for(t4_task, timeout=5.0)
+        assert t4_meta["turn_index"] == 4
+        await asyncio.wait_for(t3_task, timeout=5.0)
+
+        # DELETE active run -> cancels task & releases session lock immediately
+        started.clear()
+        gate.clear()
+        t5_task = asyncio.create_task(_run_sse({"user_input": "将被删除", "session_id": sid}))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        runs_live = (await client.get("/api/runs")).json()
+        rid5 = [r["run_id"] for r in runs_live if r["status"] == "RUNNING"][0]
+        assert (await client.delete(f"/api/runs/{rid5}")).status_code == 204
+        t6_task = asyncio.create_task(_run_sse({"user_input": "删除后立即追问", "session_id": sid}))
+        await asyncio.sleep(0.05)
+        gate.set()
+        t6_meta = await asyncio.wait_for(t6_task, timeout=5.0)
+        assert t6_meta["turn_index"] == 5
+        await asyncio.wait_for(t5_task, timeout=5.0)
+
+        assert (await client.delete(f"/api/sessions/{sid}")).status_code == 204
+        assert (await client.get(f"/api/sessions/{sid}")).status_code == 404
+        assert (await client.get(f"/api/runs/{t1_meta['run_id']}")).status_code == 404
     engine.dispose()

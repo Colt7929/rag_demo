@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models for the 7 PostgreSQL core tables."""
+"""SQLAlchemy 2.0 ORM models for the 9 PostgreSQL core tables."""
 
 from __future__ import annotations
 
@@ -37,6 +37,48 @@ class Base(DeclarativeBase):
     """Declarative base for all ORM entities."""
 
 
+class Project(Base):
+    """Workspace project container for grouping documents and sessions."""
+
+    __tablename__ = "projects"
+
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    documents: Mapped[list["Document"]] = relationship(back_populates="project")
+    sessions: Mapped[list["ConversationSession"]] = relationship(back_populates="project")
+
+
+class ConversationSession(Base):
+    """Multi-turn verification conversation grouping sequential runs."""
+
+    __tablename__ = "conversation_sessions"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid,
+        ForeignKey("projects.project_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, index=True
+    )
+
+    project: Mapped[Optional["Project"]] = relationship(back_populates="sessions")
+    runs: Mapped[list["VerificationRun"]] = relationship(
+        back_populates="session", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
 class Document(Base):
     """Source document metadata and ingestion status."""
 
@@ -54,6 +96,12 @@ class Document(Base):
     sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     doc_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     effective_date: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid,
+        ForeignKey("projects.project_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="INDEXING", index=True)
     index_stage: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     index_progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -63,6 +111,7 @@ class Document(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
 
+    project: Mapped[Optional["Project"]] = relationship(back_populates="documents")
     parent_chunks: Mapped[list["ParentChunk"]] = relationship(
         back_populates="document", cascade="all, delete-orphan", passive_deletes=True
     )
@@ -122,6 +171,16 @@ class VerificationRun(Base):
     __tablename__ = "verification_runs"
 
     run_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid,
+        ForeignKey("conversation_sessions.session_id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    turn_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True, index=True)
     user_input: Mapped[str] = mapped_column(Text, nullable=False)
     routed_intent: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="RUNNING", index=True)
@@ -133,6 +192,7 @@ class VerificationRun(Base):
         JSONType, nullable=True
     )
     final_answer: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    suggested_questions_json: Mapped[Optional[list[str]]] = mapped_column(JSONType, nullable=True)
     citations_snapshot_json: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(
         JSONType, nullable=True
     )
@@ -146,6 +206,7 @@ class VerificationRun(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow, index=True
     )
 
+    session: Mapped[Optional["ConversationSession"]] = relationship(back_populates="runs")
     verdicts: Mapped[list["ClaimVerdict"]] = relationship(
         back_populates="run", cascade="all, delete-orphan", passive_deletes=True
     )

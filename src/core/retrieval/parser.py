@@ -63,6 +63,7 @@ def normalize_text(raw: str) -> str:
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u3000", " ").replace("\xa0", " ").replace("\t", " ")
     text = text.replace("\ufeff", "")
+    text = re.sub(r"[\uf000-\uf8ff]", "", text)
     lines = [re.sub(r"[ ]{2,}", " ", ln).strip() for ln in text.split("\n")]
 
     paragraphs: list[str] = []

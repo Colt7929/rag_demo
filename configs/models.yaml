@@ -51,7 +51,7 @@ models:
     input_price_per_1m: 8.00
     output_price_per_1m: 28.00
     supports_json_mode: true
-    description: 智谱 GLM-5.2（DashScope 代理，表5-3跨厂商对比用）
+    description: 智谱 GLM-5.2（DashScope 代理）
 
 presets:
   balanced:

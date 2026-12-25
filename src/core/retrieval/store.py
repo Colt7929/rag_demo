@@ -251,6 +251,7 @@ class TriStore:
         parsed: ParsedDocument,
         doc_version: Optional[str] = None,
         effective_date: Optional[str] = None,
+        project_id: Optional[uuid.UUID] = None,
     ) -> tuple[uuid.UUID, list[ParentChunkData], list[EvidenceChunkData]]:
         """Phase 1: Persist document (INDEXING) and 3-level chunks to PG."""
         with self._sf() as session:
@@ -260,6 +261,7 @@ class TriStore:
                 sha256=sha256,
                 doc_version=doc_version,
                 effective_date=effective_date,
+                project_id=project_id,
                 status="INDEXING",
                 index_stage="chunking",
                 index_progress=20,
