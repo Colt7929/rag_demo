@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -40,6 +41,7 @@ from src.api.schemas import (
 )
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway, load_model_catalog
+from src.core.orchestrator.helpers import build_conversation_history
 from src.core.orchestrator.schemas import VerificationRequest
 from src.core.orchestrator.service import run_verification_stream
 from src.core.retrieval.parser import (
@@ -69,11 +71,13 @@ from src.storage.repositories import (
     get_next_turn_index,
     get_ready_doc_ids,
     get_ready_doc_ids_for_project,
+    get_session_history_turns,
     has_running_run_in_session,
     list_documents,
     list_projects,
     list_sessions,
     make_session_title,
+    recover_stale_running_runs,
 )
 
 
@@ -216,6 +220,14 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if init_on_startup:
             state.ensure_initialized()
+            if state.sf is not None:
+                try:
+                    with state.sf() as session:
+                        recover_stale_running_runs(session)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed to recover stale RUNNING runs on startup: %s", exc
+                    )
             if state.store is not None:
                 try:
                     await state.store.reconcile_on_startup()
@@ -609,10 +621,13 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 )
         run_uuid = uuid.uuid4()
         run_id = str(run_uuid)
+        conversation_history: Optional[str] = None
+        has_ready_docs = False
         with state.sf() as session:
             req_pid, proj_err = _resolve_project_ref(session, body.project_id)
             if proj_err is not None:
                 return proj_err
+            has_ready_docs = bool(get_ready_doc_ids(session))
             if body.session_id:
                 sess_uuid = _parse_uuid(body.session_id)
                 sess = session.get(ConversationSession, sess_uuid) if sess_uuid else None
@@ -621,6 +636,8 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 sess_id = str(sess.session_id)
                 if sess_id in state.active_sessions or has_running_run_in_session(session, sess.session_id):
                     return _json_error(409, "SESSION_BUSY", "该会话当前有正在执行的核查任务，请稍候或先停止。")
+                prior_turns = get_session_history_turns(session, sess.session_id, max_turns=3)
+                conversation_history = build_conversation_history(prior_turns)
                 turn_index = get_next_turn_index(session, sess.session_id)
                 effective_pid = req_pid if req_pid is not None else sess.project_id
                 sess.updated_at = datetime.now(timezone.utc)
@@ -668,6 +685,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
         async def _runner() -> None:
             req = VerificationRequest(
                 run_id=run_id,
+                session_id=sess_id,
                 user_input=body.user_input,
                 selected_doc_ids=resolved_doc_ids,
                 model_preset=body.model_preset,
@@ -675,6 +693,8 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 pipeline_mode=body.pipeline_mode,
                 use_cache=body.use_cache,
                 force_mode=body.force_mode,
+                conversation_history=conversation_history,
+                has_ready_docs=has_ready_docs,
             )
             try:
                 await asyncio.wait_for(

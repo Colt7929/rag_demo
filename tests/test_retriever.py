@@ -137,9 +137,14 @@ async def test_hybrid_retrieve_quota_delete_and_reconcile(tmp_path: Path) -> Non
     stats = await store.reconcile_on_startup()
     assert stats["bm25_rebuilt"] > 0
 
+    # Empty explicit scope reports available_doc_count == 0
+    res_empty = await retriever.retrieve("2022版培养方案", selected_doc_ids=[], top_k=5, mode="hybrid")
+    assert res_empty.available_doc_count == 0 and res_empty.candidates == []
+
     # Delete d2 and verify it is excluded from subsequent retrievals
     assert await store.delete_document(d2) is True
     res2 = await retriever.retrieve("2022版培养方案", top_k=5, mode="hybrid")
+    assert res2.available_doc_count == 1
     assert all(c.doc_id != str(d2) for c in res2.candidates)
     engine.dispose()
 

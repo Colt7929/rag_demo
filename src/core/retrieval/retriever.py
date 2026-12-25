@@ -61,6 +61,7 @@ class RetrievalResult:
     candidates: list[RetrievedCandidate] = field(default_factory=list)
     trace_candidates: list[RetrievedCandidate] = field(default_factory=list)
     top_score: float = 0.0
+    available_doc_count: int = 0
 
 
 def apply_per_doc_quota(
@@ -165,8 +166,9 @@ class HybridRetriever:
         per_doc_quota: Optional[int],
     ) -> RetrievalResult:
         allowed = self._allowed_doc_ids(selected_doc_ids)
+        avail_count = len(allowed)
         if not allowed:
-            return RetrievalResult()
+            return RetrievalResult(available_doc_count=0)
         dense_hits = self._dense_search_sync(
             query, allowed, top_k if mode == "b1_naive" else DENSE_TOP_N
         )
@@ -188,7 +190,7 @@ class HybridRetriever:
             entry["bm25_rank"] = rank
             entry["rrf"] += 1.0 / (RRF_K + rank)
         if not fused:
-            return RetrievalResult()
+            return RetrievalResult(available_doc_count=avail_count)
 
         with self._sf() as session:
             pg_rows = get_evidence_by_ids(session, list(fused.keys()))
@@ -208,7 +210,7 @@ class HybridRetriever:
                 )
             )
         if not cands:
-            return RetrievalResult()
+            return RetrievalResult(available_doc_count=avail_count)
         if mode == "b1_naive":
             cands.sort(key=lambda c: c.rerank_score, reverse=True)
             selected, traced = apply_per_doc_quota(cands, top_k=top_k, per_doc_quota=None)
@@ -217,7 +219,12 @@ class HybridRetriever:
             cands = self._rerank_sync(query, cands[: max(top_k * 4, 20)])
             selected, traced = apply_per_doc_quota(cands, top_k=top_k, per_doc_quota=per_doc_quota)
         top_score = selected[0].rerank_score if selected else 0.0
-        return RetrievalResult(candidates=selected, trace_candidates=traced, top_score=top_score)
+        return RetrievalResult(
+            candidates=selected,
+            trace_candidates=traced,
+            top_score=top_score,
+            available_doc_count=avail_count,
+        )
 
     async def retrieve(
         self,

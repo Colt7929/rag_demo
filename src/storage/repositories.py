@@ -402,3 +402,56 @@ def _pack_session_summary(
         "summary_counts": counts,
         "updated_at": sess.updated_at,
     }
+
+
+def recover_stale_running_runs(session: Session) -> int:
+    """Mark leftover RUNNING runs from an abrupt server crash as FAILED."""
+    rows = session.execute(
+        select(VerificationRun).where(VerificationRun.status == "RUNNING")
+    ).scalars().all()
+    for r in rows:
+        r.status = "FAILED"
+        r.error_message = "Server restarted"
+    if rows:
+        session.commit()
+    return len(rows)
+
+
+def get_session_history_turns(
+    session: Session, session_id: uuid.UUID, *, max_turns: int = 3
+) -> list[dict[str, Any]]:
+    """Fetch the last <=max_turns COMPLETED non-CHITCHAT turns with verdicts."""
+    runs = session.execute(
+        select(VerificationRun)
+        .where(
+            VerificationRun.session_id == session_id,
+            VerificationRun.status == "COMPLETED",
+            or_(
+                VerificationRun.routed_intent.is_(None),
+                VerificationRun.routed_intent != "CHITCHAT",
+            ),
+        )
+        .order_by(VerificationRun.turn_index.desc(), VerificationRun.created_at.desc())
+        .limit(max_turns)
+    ).scalars().all()
+    if not runs:
+        return []
+    runs.reverse()
+    rids = [r.run_id for r in runs]
+    vmap: dict[uuid.UUID, list[dict[str, Any]]] = {rid: [] for rid in rids}
+    for v in session.execute(
+        select(ClaimVerdict)
+        .where(ClaimVerdict.run_id.in_(rids))
+        .order_by(ClaimVerdict.seq_no.asc())
+    ).scalars():
+        vmap[v.run_id].append({"item_text": v.item_text, "verdict": v.verdict})
+    return [
+        {
+            "turn_index": r.turn_index,
+            "status": r.status,
+            "routed_intent": r.routed_intent,
+            "user_input": r.user_input,
+            "verdicts": vmap[r.run_id],
+        }
+        for r in runs
+    ]

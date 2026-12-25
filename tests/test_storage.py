@@ -230,3 +230,62 @@ def test_project_set_null_and_session_cascade_sqlite() -> None:
         s.expire_all()
         assert s.get(VerificationRun, run_id) is None
     engine.dispose()
+
+
+def test_history_turns_and_stale_running_recovery_pg() -> None:
+    from src.storage.repositories import get_session_history_turns, recover_stale_running_runs
+
+    url = _get_test_db_url()
+    engine = create_db_engine(url)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+    except Exception as exc:
+        engine.dispose()
+        if os.getenv("REQUIRE_PG") == "1":
+            raise AssertionError(f"PostgreSQL required but unavailable at {url}: {exc}") from exc
+        pytest.skip(f"PostgreSQL unavailable at {url}: {exc}")
+
+    init_db(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    with SessionLocal() as s:
+        sess = ConversationSession(title="历史与恢复测试")
+        s.add(sess)
+        s.flush()
+        specs = [
+            (1, "COMPLETED", "QUESTION_VERIFY", "q1"),
+            (2, "COMPLETED", "CHITCHAT", "hi"),
+            (3, "FAILED", "QUESTION_VERIFY", "q3"),
+            (4, "COMPLETED", None, "q4"),
+            (5, "COMPLETED", "CLAIM_VERIFY", "q5"),
+            (6, "COMPLETED", "QUESTION_VERIFY", "q6"),
+            (7, "RUNNING", "QUESTION_VERIFY", "q7"),
+            (8, "CANCELLED", "QUESTION_VERIFY", "q8"),
+        ]
+        runs = [
+            VerificationRun(
+                session_id=sess.session_id, turn_index=ti,
+                status=st, routed_intent=ri, user_input=ui,
+            )
+            for ti, st, ri, ui in specs
+        ]
+        s.add_all(runs)
+        s.flush()
+        s.add(ClaimVerdict(
+            item_id=f"{runs[0].run_id}_I01", run_id=runs[0].run_id, seq_no=1,
+            item_text="v1", item_type="claim", verdict="SUPPORTED",
+            doc_stances_json=[], rationale="ok",
+        ))
+        s.commit()
+
+        hist = get_session_history_turns(s, sess.session_id, max_turns=3)
+        assert [h["turn_index"] for h in hist] == [4, 5, 6]
+        assert recover_stale_running_runs(s) >= 1
+        s.expire_all()
+        assert s.get(VerificationRun, runs[6].run_id).status == "FAILED"
+        assert s.get(VerificationRun, runs[6].run_id).error_message == "Server restarted"
+        assert s.get(VerificationRun, runs[7].run_id).status == "CANCELLED"
+        assert s.get(VerificationRun, runs[0].run_id).status == "COMPLETED"
+        s.delete(sess)
+        s.commit()
+    engine.dispose()

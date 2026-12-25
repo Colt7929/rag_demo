@@ -65,6 +65,7 @@ class ReferencedQuote(BaseModel):
 class SynthesizerOutput(BaseModel):
     answer_markdown: str
     referenced_quotes: list[ReferencedQuote] = Field(default_factory=list)
+    suggested_questions: list[str] = Field(default_factory=list, max_length=3)
 
 
 class FaithfulnessAuditOutput(BaseModel):
@@ -108,6 +109,9 @@ class VerificationRequest:
     use_cache: bool = True
     force_mode: Optional[Literal["question_verify", "claim_verify"]] = None
     run_id: Optional[str] = None
+    session_id: Optional[str] = None
+    conversation_history: Optional[str] = None
+    has_ready_docs: Optional[bool] = None
 
 
 @dataclass
@@ -144,3 +148,4 @@ class VerificationResult:
     step_count: int = 0
     llm_call_count: int = 0
     summary_counts: dict[str, int] = field(default_factory=dict)
+    suggested_questions: list[str] = field(default_factory=list)

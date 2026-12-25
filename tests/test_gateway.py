@@ -73,8 +73,10 @@ def test_all_prompt_templates_render_and_cove_isolation() -> None:
         {
             "user_input": "总学分",
             "revision_feedback": None,
-            "verdicts": [{"item_id": "I1", "item_text": "总学分160", "verdict": "SUPPORTED",
-                          "conflict_type": None, "conflict_point": None, "rationale": "ok"}],
+            "verdicts": [{
+                "label": "子项 1", "item_text": "总学分160", "verdict_label": "证据支持",
+                "conflict_type_label": "", "conflict_point": "", "rationale": "ok",
+            }],
             "evidence_items": [{"alias": "E1", "doc_name": "a.md", "doc_version": "v2024",
                                 "content": "160学分"}],
         },
@@ -82,17 +84,33 @@ def test_all_prompt_templates_render_and_cove_isolation() -> None:
     p6 = render_prompt(
         "faithfulness_auditor",
         {
-            "verdicts": [{"item_text": "总学分160", "verdict": "SUPPORTED", "conflict_point": None}],
+            "verdicts": [{
+                "label": "子项 1", "item_text": "总学分160",
+                "verdict_label": "证据支持", "conflict_point": "",
+            }],
             "evidence_items": [{"alias": "E1", "content": "160学分"}],
             "answer_markdown": "总学分为160 [E1]。",
         },
     )
     for p in (p1, p2, p3, p4, p5, p6):
         assert p.version and len(p.messages) >= 2
-    # CoVe isolation: verifier prompt template must not have a draft slot
+    assert (p1.version, p2.version, p5.version, p6.version) == ("2.0", "2.0", "2.0", "2.0")
+    assert "历史已核查命题" not in p1.messages[-1]["content"]
+    assert "历史已核查命题" not in p2.messages[-1]["content"]
+    for p in (p5, p6):
+        full_text = "\n".join(m["content"] for m in p.messages)
+        for forbidden in ("I01", "SUPPORTED", "REFUTED", "CONFLICTING", "INSUFFICIENT"):
+            assert forbidden not in full_text
+    # CoVe isolation: verifier prompt template must not have a draft or history slot
     verifier_path = Path(__file__).resolve().parent.parent / "prompts" / "verifier.yaml"
     verifier_yaml = verifier_path.read_text(encoding="utf-8")
     assert "draft" not in verifier_yaml.lower()
+    assert "conversation_history" not in verifier_yaml.lower()
+    # Turn 2 history renders only when provided
+    p1_h = render_prompt("intent_router", {"user_input": "那修业年限呢？", "conversation_history": "第1轮提问：学分"})
+    p2_h = render_prompt("decomposer", {"mode": "question_verify", "user_input": "那修业年限呢？", "conversation_history": "第1轮提问：学分"})
+    assert "历史已核查命题" in p1_h.messages[-1]["content"]
+    assert "历史已核查命题" in p2_h.messages[-1]["content"]
 
 
 def test_extract_json_strips_think_and_fence() -> None:

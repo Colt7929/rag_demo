@@ -52,6 +52,7 @@ def _persist_run_final_sync(
     total_tokens: int,
     estimated_cost_cny: float,
     error_message: Optional[str] = None,
+    suggested_questions: Optional[list[str]] = None,
 ) -> None:
     if sf is None:
         return
@@ -63,6 +64,7 @@ def _persist_run_final_sync(
         run.routed_intent = routed_intent
         run.overall_verdict = overall_verdict
         run.final_answer = final_answer
+        run.suggested_questions_json = list(suggested_questions or [])
         run.citations_snapshot_json = citations
         run.skipped_sentences_json = skipped_sentences
         run.audit_passed = audit_passed
@@ -261,6 +263,7 @@ async def run_verification_stream(
             total_tokens=ctx.total_tokens,
             estimated_cost_cny=ctx.estimated_cost_cny,
             error_message=err_msg,
+            suggested_questions=final_state.get("suggested_questions", []),
         )
         persisted_trace_idx = len(ctx.traces)
 
@@ -286,6 +289,7 @@ async def run_verification_stream(
         step_count=len(ctx.traces),
         llm_call_count=ctx.llm_call_count,
         summary_counts=summary_counts,
+        suggested_questions=list(final_state.get("suggested_questions", [])),
     )
     if emit_cb is not None:
         await emit_cb(
@@ -294,6 +298,7 @@ async def run_verification_stream(
                 "status": "COMPLETED",
                 "overall_verdict": result.overall_verdict,
                 "final_answer": result.final_answer,
+                "suggested_questions": result.suggested_questions,
                 "citations": result.citations,
                 "audit_passed": result.audit_passed,
                 "revision_count": result.revision_count,

@@ -470,3 +470,133 @@ async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
         assert (await client.get(f"/api/sessions/{sid}")).status_code == 404
         assert (await client.get(f"/api/runs/{t1_meta['run_id']}")).status_code == 404
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_running_recovered_on_startup(tmp_path: Path) -> None:
+    from src.storage.models import ConversationSession, VerificationRun
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'stale.db'}")
+    init_db(engine)
+    sf = sessionmaker(bind=engine, expire_on_commit=False)
+    store = TriStore(
+        session_factory=sf, chroma_dir=tmp_path / "chroma",
+        bm25_path=tmp_path / "bm25" / "index.json",
+        embedder=_FakeEmbedder(), reranker=_FakeReranker(), collection_name="stale_col",
+    )
+    app = create_app(
+        session_factory=sf, store=store, retriever=HybridRetriever(store, sf),
+        gateway=_FakeGateway(), init_on_startup=True,
+    )
+    with sf() as s:
+        sess = ConversationSession(title="重启恢复测试")
+        s.add(sess)
+        s.flush()
+        stale = VerificationRun(
+            session_id=sess.session_id, turn_index=1,
+            user_input="卡住的任务", status="RUNNING", pipeline_mode="full",
+        )
+        s.add(stale)
+        s.commit()
+        sid = str(sess.session_id)
+        stale_id = stale.run_id
+
+    async with app.router.lifespan_context(app):
+        with sf() as s:
+            row = s.get(VerificationRun, stale_id)
+            assert row is not None
+            assert row.status == "FAILED"
+            assert row.error_message == "Server restarted"
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with client.stream(
+                "POST", "/api/verify/stream",
+                json={"user_input": "你好", "session_id": sid},
+            ) as resp:
+                assert resp.status_code == 200
+                body = await resp.aread()
+                assert b"event: run_created" in body
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_turn_sse_history_and_suggested_questions(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class _TrackingGateway:
+        async def complete_json(self, role, rendered, schema, **_kwargs):
+            calls.append((role, rendered.messages[-1]["content"]))
+            if role == "intent_router":
+                data = IntentOutput(intent="QUESTION_VERIFY")
+            elif role == "decomposer":
+                data = DecomposeOutput(units=[AtomicUnit(item_text="总学分160学分。", item_type="claim")])
+            elif role == "verifier":
+                data = VerifierOutput(
+                    verdict="SUPPORTED", doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")], rationale="ok"
+                )
+            elif role == "synthesizer":
+                data = SynthesizerOutput(
+                    answer_markdown="**总学分为160学分 [E1]。**",
+                    referenced_quotes=[ReferencedQuote(alias="E1", quoted_span="总学分为160学分")],
+                    suggested_questions=["实践学分具体要求是多少？", "必修课占比有没有限制？"],
+                )
+            elif role == "faithfulness_auditor":
+                data = FaithfulnessAuditOutput(passed=True)
+            else:
+                raise AssertionError(role)
+            return GatewayResult(
+                data=data, model_id="fake", prompt_tokens=10, completion_tokens=5,
+                estimated_cost_cny=0.0001, latency_ms=1, cache_hit=False, repaired=False,
+            )
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'two_turn.db'}")
+    init_db(engine)
+    sf = sessionmaker(bind=engine, expire_on_commit=False)
+    store = TriStore(
+        session_factory=sf, chroma_dir=tmp_path / "chroma",
+        bm25_path=tmp_path / "bm25" / "index.json",
+        embedder=_FakeEmbedder(), reranker=_FakeReranker(), collection_name="two_turn_col",
+    )
+    app = create_app(
+        session_factory=sf, store=store, retriever=HybridRetriever(store, sf),
+        gateway=_TrackingGateway(), init_on_startup=False,
+    )
+    from src.core.retrieval.parser import parse_document
+    await store.ingest_document(
+        filename="plan.txt", file_type="txt", sha256="sha_2t_1",
+        parsed=parse_document("2024版培养方案总学分为160学分。".encode("utf-8"), "txt"),
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async def _collect(payload: dict) -> tuple[dict, dict]:
+            ev_meta, ev_done = {}, {}
+            async with client.stream("POST", "/api/verify/stream", json=payload) as r:
+                assert r.status_code == 200
+                cur = None
+                async for line in r.aiter_lines():
+                    if line.startswith("event: "):
+                        cur = line[7:]
+                    elif line.startswith("data: "):
+                        data = json.loads(line[6:])
+                        if cur == "run_created":
+                            ev_meta = data["payload"]
+                        elif cur == "completed":
+                            ev_done = data["payload"]
+            return ev_meta, ev_done
+
+        m1, d1 = await _collect({"user_input": "总学分是多少？"})
+        sid = m1["session_id"]
+        assert "历史已核查命题" not in dict(calls)["intent_router"]
+        assert d1["suggested_questions"] == ["实践学分具体要求是多少？", "必修课占比有没有限制？"]
+        calls.clear()
+        m2, d2 = await _collect({"user_input": "那修业年限呢？", "session_id": sid})
+        call_map = dict(calls)
+        assert "历史已核查命题" in call_map["intent_router"] and "证据支持" in call_map["intent_router"]
+        assert "历史已核查命题" in call_map["decomposer"] and "历史已核查命题" not in call_map["verifier"]
+        assert "历史已核查命题" not in call_map["synthesizer"]
+        assert "历史已核查命题" not in call_map["faithfulness_auditor"]
+        assert d2["suggested_questions"] == ["实践学分具体要求是多少？", "必修课占比有没有限制？"]
+        assert (await client.get(f"/api/runs/{m2['run_id']}")).json()["suggested_questions"] == d2["suggested_questions"]
+        turns = (await client.get(f"/api/sessions/{sid}")).json()["turns"]
+        assert [t["suggested_questions"] for t in turns] == [d1["suggested_questions"], d2["suggested_questions"]]
+    engine.dispose()

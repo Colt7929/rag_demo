@@ -12,12 +12,17 @@ from langgraph.graph import END, StateGraph
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway
 from src.core.orchestrator.helpers import (
+    CHITCHAT_SUGGESTIONS,
+    EMPTY_SCOPE_SUGGESTIONS,
     aggregate_overall_verdict,
     canonicalize_citations,
     entity_coverage_ratio,
+    format_verdicts_for_prompt,
     hard_audit_quotes,
     normalize_alias,
     rule_route_intent,
+    sanitize_answer_markdown,
+    sanitize_suggested_questions,
 )
 from src.core.orchestrator.schemas import (
     AblationDirectOutput,
@@ -52,6 +57,7 @@ class GraphState(TypedDict, total=False):
     audit_passed: bool
     hard_audit_passed: bool
     revision_count: int
+    suggested_questions: list[str]
 
 
 class RunContext:
@@ -93,6 +99,7 @@ class RunContext:
         self.llm_call_count = 0
         self.routed_intent: Optional[str] = None
         self.skipped_sentences: list[dict[str, Any]] = []
+        self.empty_scope_units: set[str] = set()
         self._step_seq = 0
 
 
@@ -179,6 +186,9 @@ def _inline_to_dict(ic: InlineContext) -> dict[str, Any]:
 def build_verification_graph(ctx: RunContext):
     """Build and compile the LangGraph StateGraph for a single run."""
 
+    def _suggestions_enabled() -> bool:
+        return ctx.req.pipeline_mode == "full" and ctx.req.session_id is not None
+
     async def node_intent_router(state: GraphState) -> GraphState:
         started = ctx.now_ms()
         if ctx.req.force_mode:
@@ -191,7 +201,10 @@ def build_verification_graph(ctx: RunContext):
                 reply = "你好！我可以帮你多文档核查事实陈述或解答需溯源的问题。请直接输入要核查的内容。"
                 p_tok, c_tok = 0, 0
             else:
-                prompt = render_prompt("intent_router", {"user_input": ctx.req.user_input})
+                ir_vars: dict[str, Any] = {"user_input": ctx.req.user_input}
+                if ctx.req.conversation_history:
+                    ir_vars["conversation_history"] = ctx.req.conversation_history
+                prompt = render_prompt("intent_router", ir_vars)
                 res = await ctx.gateway.complete_json(
                     "intent_router", prompt, IntentOutput,
                     single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
@@ -214,6 +227,11 @@ def build_verification_graph(ctx: RunContext):
 
 
     async def node_chitchat_finish(state: GraphState) -> GraphState:
+        suggestions = (
+            list(CHITCHAT_SUGGESTIONS[:3])
+            if _suggestions_enabled() and bool(ctx.req.has_ready_docs)
+            else []
+        )
         return {
             "final_answer": state.get("direct_reply", ""),
             "citations": [],
@@ -223,6 +241,7 @@ def build_verification_graph(ctx: RunContext):
             "audit_passed": True,
             "hard_audit_passed": True,
             "revision_count": 0,
+            "suggested_questions": suggestions,
         }
 
     async def node_decomposer(state: GraphState) -> GraphState:
@@ -240,7 +259,10 @@ def build_verification_graph(ctx: RunContext):
             p_tok = c_tok = 0
         else:
             mode = "question_verify" if intent == "QUESTION_VERIFY" else "claim_verify"
-            prompt = render_prompt("decomposer", {"mode": mode, "user_input": ctx.req.user_input})
+            dec_vars: dict[str, Any] = {"mode": mode, "user_input": ctx.req.user_input}
+            if ctx.req.conversation_history:
+                dec_vars["conversation_history"] = ctx.req.conversation_history
+            prompt = render_prompt("decomposer", dec_vars)
             res = await ctx.gateway.complete_json(
                 "decomposer", prompt, DecomposeOutput,
                 single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
@@ -300,7 +322,11 @@ def build_verification_graph(ctx: RunContext):
             "retriever_r1", started_offset_ms=started, sub_item_id=item_id, round_no=1,
             rerank_top_score=round(r1.top_score, 4),
             top_candidates=[c.to_trace_dict() for c in r1.trace_candidates[:8]],
+            payload={"available_doc_count": r1.available_doc_count},
         )
+        if r1.available_doc_count == 0 and not r1.candidates:
+            ctx.empty_scope_units.add(item_id)
+            return [], True
         if not ctx.cfg.decompose_and_crag:
             return [_cand_to_dict(c) for c in r1.candidates], False
 
@@ -389,12 +415,18 @@ def build_verification_graph(ctx: RunContext):
             local_alias_map[alias] = ed
 
         if short_circuit:
+            is_empty = item_id in ctx.empty_scope_units
+            rationale = (
+                "当前选定范围内没有已就绪的文档，无法执行证据核查。"
+                if is_empty
+                else "经两轮检索与改写补检，证据重排得分仍低于最低置信阈值，短路判为证据不足。"
+            )
             verdict = {
                 "item_id": item_id, "seq_no": unit["seq_no"],
                 "item_text": unit["item_text"], "item_type": unit["item_type"],
                 "verdict": "INSUFFICIENT", "conflict_type": None,
                 "conflict_point": None, "doc_stances": [],
-                "rationale": "经两轮检索与改写补检，证据重排得分仍低于最低置信阈值，短路判为证据不足。",
+                "rationale": rationale,
             }
             dur = max(0, ctx.now_ms() - unit_t0)
             await ctx.emit("unit_verified", {**verdict, "duration_ms": dur})
@@ -496,6 +528,25 @@ def build_verification_graph(ctx: RunContext):
     async def node_synthesizer_audit(state: GraphState) -> GraphState:
         verdicts = state.get("verdicts", [])
         overall = aggregate_overall_verdict([v["verdict"] for v in verdicts])
+        all_empty_scope = bool(verdicts) and all(
+            v.get("item_id") in ctx.empty_scope_units for v in verdicts
+        )
+        if all_empty_scope:
+            suggestions = (
+                list(EMPTY_SCOPE_SUGGESTIONS[:3])
+                if _suggestions_enabled() and bool(ctx.req.has_ready_docs)
+                else []
+            )
+            return {
+                "final_answer": (
+                    "当前选定范围内没有已就绪的文档，无法执行证据核查。"
+                    "请先上传并等待文档完成索引，或切换到包含就绪文档的范围后重试。"
+                ),
+                "citations": [], "verdicts": verdicts,
+                "overall_verdict": "INSUFFICIENT", "audit_passed": True,
+                "hard_audit_passed": True, "revision_count": 0,
+                "suggested_questions": suggestions,
+            }
 
         if not ctx.cfg.double_audit:
             if ablation_outputs:
@@ -503,7 +554,7 @@ def build_verification_graph(ctx: RunContext):
                 raw_quotes = [q for a in ablation_outputs for q in a.referenced_quotes]
                 hard_ok, _issues, alias_ok = hard_audit_quotes(raw_md, raw_quotes, ctx.alias_map)
                 final_md, citations, ev_to_cite = canonicalize_citations(
-                    raw_md, ctx.alias_map, alias_ok
+                    sanitize_answer_markdown(raw_md), ctx.alias_map, alias_ok
                 )
             else:
                 final_md, citations, ev_to_cite, hard_ok = (
@@ -516,6 +567,7 @@ def build_verification_graph(ctx: RunContext):
                 "final_answer": final_md, "citations": citations, "verdicts": verdicts,
                 "overall_verdict": overall, "audit_passed": hard_ok,
                 "hard_audit_passed": hard_ok, "revision_count": 0,
+                "suggested_questions": [],
             }
 
         evidence_items = [
@@ -523,12 +575,14 @@ def build_verification_graph(ctx: RunContext):
              "content": m["content"]}
             for a, m in ctx.alias_map.items()
         ]
+        prompt_verdicts = format_verdicts_for_prompt(verdicts)
         revision_count = 0
         revision_feedback: Optional[str] = None
         hard_ok = False
         audit_ok = False
         alias_ok: dict[str, bool] = {}
         syn_out: Optional[SynthesizerOutput] = None
+        cleaned_md = ""
 
         for attempt in range(2):
             stage = "revising" if attempt == 1 else "synthesizing"
@@ -542,7 +596,7 @@ def build_verification_graph(ctx: RunContext):
                 {
                     "user_input": ctx.req.user_input,
                     "revision_feedback": revision_feedback,
-                    "verdicts": verdicts,
+                    "verdicts": prompt_verdicts,
                     "evidence_items": evidence_items,
                 },
             )
@@ -552,6 +606,7 @@ def build_verification_graph(ctx: RunContext):
             )
             ctx.record_llm(s_res)
             syn_out = s_res.data
+            cleaned_md = sanitize_answer_markdown(syn_out.answer_markdown)
             ctx.add_trace(
                 "synthesizer" if attempt == 0 else "synthesizer_revise",
                 started_offset_ms=s_t0,
@@ -564,7 +619,7 @@ def build_verification_graph(ctx: RunContext):
                 {"stage": "hard_auditing", "revision_no": attempt, "note": ""},
             )
             hard_ok, hard_issues, alias_ok = hard_audit_quotes(
-                syn_out.answer_markdown, syn_out.referenced_quotes, ctx.alias_map
+                cleaned_md, syn_out.referenced_quotes, ctx.alias_map
             )
 
             await ctx.emit(
@@ -575,11 +630,11 @@ def build_verification_graph(ctx: RunContext):
             f_prompt = render_prompt(
                 "faithfulness_auditor",
                 {
-                    "verdicts": verdicts,
+                    "verdicts": prompt_verdicts,
                     "evidence_items": [
                         {"alias": a, "content": m["content"]} for a, m in ctx.alias_map.items()
                     ],
-                    "answer_markdown": syn_out.answer_markdown,
+                    "answer_markdown": cleaned_md,
                 },
             )
             f_res = await ctx.gateway.complete_json(
@@ -599,8 +654,12 @@ def build_verification_graph(ctx: RunContext):
             revision_count = 1
             revision_feedback = "；".join(all_issues) or "请严格忠实原文并修复引用。"
 
-        raw_md = syn_out.answer_markdown if syn_out is not None else ""
-        final_md, citations, ev_to_cite = canonicalize_citations(raw_md, ctx.alias_map, alias_ok)
+        final_md, citations, ev_to_cite = canonicalize_citations(cleaned_md, ctx.alias_map, alias_ok)
+        suggestions = (
+            sanitize_suggested_questions(syn_out.suggested_questions, max_items=3)
+            if (_suggestions_enabled() and syn_out is not None)
+            else []
+        )
         for v in verdicts:
             for st in v.get("doc_stances", []):
                 st["cite_index"] = ev_to_cite.get(st["ev_id"])
@@ -608,6 +667,7 @@ def build_verification_graph(ctx: RunContext):
             "final_answer": final_md, "citations": citations, "verdicts": verdicts,
             "overall_verdict": overall, "audit_passed": audit_ok,
             "hard_audit_passed": hard_ok, "revision_count": revision_count,
+            "suggested_questions": suggestions,
         }
 
     def _route_after_intent(state: GraphState) -> str:
