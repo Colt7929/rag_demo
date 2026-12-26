@@ -1,0 +1,15 @@
+{
+  "status": "COMPLETED",
+  "verdicts": [{"seq_no": 1, "item_id": "mock_I01", "execution_error": null}],
+  "traces": [
+    {
+      "sub_item_id": "mock_I01", "node_name": "retriever_r1", "round_no": 1,
+      "payload": {"targets": ["V1", "V2"], "missing_targets": ["V2"],
+                  "trigger": "missing_target", "selected_ev_ids": ["old", "noise"]}
+    },
+    {
+      "sub_item_id": "mock_I01", "node_name": "retriever_r2", "round_no": 2,
+      "payload": {"missing_targets": [], "selected_ev_ids": ["old", "new", "noise"]}
+    }
+  ]
+}

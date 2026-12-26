@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from scripts.score_evidence import score_unit
 from src.core.gateway.model_gateway import GatewayResult
 from src.core.gateway.types import LLMTimeoutError
 from src.core.orchestrator.evidence import comparison_targets, select_evidence
@@ -297,6 +298,9 @@ async def test_high_score_with_missing_side(policy, seconds, want_second):
         gateway=FakeGateway(handler), retriever=ret, run_timeout_s=seconds,
     )
     assert len(ret.calls) == 1 + int(want_second)
+    counts = score_unit(vars(res), 1, [["1", "2"]])
+    assert counts["first_complete_at_5"] is False
+    assert counts["final_complete_at_5"] is want_second
     tr = [t for t in res.traces if t["node_name"].startswith("retriever")]
     assert tr[0]["payload_json"]["budget_skipped"] == (seconds == 20)
     if want_second:
