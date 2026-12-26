@@ -65,6 +65,27 @@ class FakeRetriever:
         return self._r2
 
 
+@pytest.mark.parametrize("cached,repair,retries,attempts", [(True, False, 0, 0), (False, True, 2, 4)])
+async def test_trace_separates_model_request_attempts_from_logical_calls(cached, repair, retries, attempts):
+    class Gateway:
+        async def complete_json(self, *args, **kwargs):
+            return GatewayResult(
+                data=IntentOutput(intent="CHITCHAT", direct_reply="你好"), model_id="mock",
+                prompt_tokens=15, completion_tokens=4, estimated_cost_cny=0.01, latency_ms=1,
+                cache_hit=cached, repaired=repair, retry_count=retries,
+                billed_cost_cny=0 if cached else 0.01,
+            )
+
+    res = await run_verification_sync(VerificationRequest(user_input="聊两句"),
+                                      gateway=Gateway(), retriever=None)
+    assert res.llm_call_count == 1 and res.total_tokens == 19
+    trace = res.traces[0]["payload_json"]["llm"]
+    assert trace["request_attempts_estimate"] == attempts
+    assert trace["cache_hit"] is cached and trace["repaired"] is repair
+    assert trace["model_id"] == "mock" and trace["prompt_version"] == "2.0"
+    assert trace["uncached_cost_cny"] == res.billed_cost_cny
+
+
 def test_overall_verdict_priority_and_truth_table() -> None:
     assert aggregate_overall_verdict(["SUPPORTED", "CONFLICTING", "REFUTED"]) == "CONFLICTING"
     assert aggregate_overall_verdict(["SUPPORTED", "REFUTED"]) == "REFUTED"

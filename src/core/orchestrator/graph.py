@@ -12,7 +12,7 @@ from langgraph.graph import END, StateGraph
 
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway
-from src.core.gateway.types import LLMTimeoutError
+from src.core.gateway.types import GatewayResult, LLMTimeoutError
 from src.core.orchestrator.decision import citation_issues, decision_error
 from src.core.orchestrator.evidence import comparison_targets, select_evidence, targeted_query
 from src.core.orchestrator.helpers import (
@@ -40,7 +40,7 @@ from src.core.orchestrator.schemas import (
     VerificationRequest,
     VerifierOutput,
 )
-from src.core.prompts.loader import render_prompt
+from src.core.prompts.loader import RenderedPrompt, render_prompt
 from src.core.retrieval.retriever import RetrievedCandidate
 
 EmitCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -145,7 +145,7 @@ class RunContext:
         rem = self.budget.remaining_s()
         if rem <= 1.0:
             raise RunTimeoutError(f"核查任务超出总预算 ({self.budget.total_s:.0f}s)")
-        return await self.gateway.complete_json(
+        result = await self.gateway.complete_json(
             role,
             prompt,
             schema,
@@ -154,7 +154,8 @@ class RunContext:
             use_cache=self.req.use_cache,
             budget_remaining_s=rem,
         )
-
+        self.record_llm(result)
+        return result
 
     def now_ms(self) -> int:
         return int((time.perf_counter() - self.t0) * 1000)
@@ -180,11 +181,21 @@ class RunContext:
         rewritten_query: Optional[str] = None,
         top_candidates: Optional[list[dict[str, Any]]] = None,
         payload: Optional[dict[str, Any]] = None,
-        prompt_tokens: int = 0,
-        completion_tokens: int = 0,
-        reasoning_tokens: int = 0,
-        retry_count: int = 0,
+        llm: Optional[GatewayResult] = None,
+        prompt: Optional[RenderedPrompt] = None,
     ) -> None:
+        if llm is not None:
+            # Count gateway attempts on successful calls, including repair and retry.
+            # A failed request may have no usage record. This is not a provider bill.
+            payload = {**(payload or {}), "llm": {
+                "model_id": llm.model_id,
+                "prompt_version": prompt.version if prompt else None,
+                "cache_hit": llm.cache_hit,
+                "repaired": llm.repaired,
+                "request_attempts_estimate": 0 if llm.cache_hit else 1 + llm.retry_count + int(llm.repaired),
+                "estimated_cost_cny": llm.estimated_cost_cny,
+                "uncached_cost_cny": llm.billed_cost_cny,
+            }}
         self._step_seq += 1
         self.traces.append(
             {
@@ -198,10 +209,10 @@ class RunContext:
                 "rewritten_query": rewritten_query,
                 "top_candidates_json": top_candidates,
                 "payload_json": payload,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "reasoning_tokens": reasoning_tokens,
-                "retry_count": retry_count,
+                "prompt_tokens": llm.prompt_tokens if llm else 0,
+                "completion_tokens": llm.completion_tokens if llm else 0,
+                "reasoning_tokens": llm.reasoning_tokens if llm else 0,
+                "retry_count": llm.retry_count if llm else 0,
             }
         )
 
@@ -254,36 +265,31 @@ def build_verification_graph(ctx: RunContext):
 
     async def node_intent_router(state: GraphState) -> GraphState:
         started = ctx.now_ms()
+        res = prompt = None
         if ctx.req.force_mode:
             intent = ctx.req.force_mode.upper()
-            method, reply, p_tok, c_tok, r_tok, retries = "rule", "", 0, 0, 0, 0
+            method, reply = "rule", ""
         else:
             rule_hit = rule_route_intent(ctx.req.user_input)
             if rule_hit == "CHITCHAT":
                 intent, method = "CHITCHAT", "rule"
                 reply = "你好！我可以帮你多文档核查事实陈述或解答需溯源的问题。请直接输入要核查的内容。"
-                p_tok, c_tok, r_tok, retries = 0, 0, 0, 0
             elif known_empty:
                 intent = "QUESTION_VERIFY" if ctx.req.user_input.endswith(("?", "？")) else "CLAIM_VERIFY"
-                method, reply, p_tok, c_tok, r_tok, retries = "rule", "", 0, 0, 0, 0
+                method, reply = "rule", ""
             else:
                 ir_vars: dict[str, Any] = {"user_input": ctx.req.user_input}
                 if ctx.req.conversation_history:
                     ir_vars["conversation_history"] = ctx.req.conversation_history
                 prompt = render_prompt("intent_router", ir_vars)
                 res = await ctx.complete_json("intent_router", prompt, IntentOutput)
-                ctx.record_llm(res)
                 intent, method = res.data.intent, "llm"
                 reply = res.data.direct_reply if intent == "CHITCHAT" else ""
-                p_tok, c_tok = res.prompt_tokens, res.completion_tokens
-                r_tok = getattr(res, "reasoning_tokens", 0)
-                retries = getattr(res, "retry_count", 0)
         ctx.routed_intent = intent
         ctx.add_trace(
             "intent_router", started_offset_ms=started,
             payload={"routed_intent": intent, "router_method": method},
-            prompt_tokens=p_tok, completion_tokens=c_tok,
-            reasoning_tokens=r_tok, retry_count=retries,
+            llm=res, prompt=prompt,
         )
         await ctx.emit(
             "intent_routed",
@@ -312,6 +318,7 @@ def build_verification_graph(ctx: RunContext):
 
     async def node_decomposer(state: GraphState) -> GraphState:
         started = ctx.now_ms()
+        res = prompt = None
         intent = state["routed_intent"]
         item_type = "question" if intent == "QUESTION_VERIFY" else "claim"
         if known_empty or not ctx.cfg.decompose_and_crag or ctx.inline_contexts is not None:
@@ -322,7 +329,6 @@ def build_verification_graph(ctx: RunContext):
                 "item_type": item_type,
             }]
             skipped: list[dict[str, Any]] = []
-            p_tok = c_tok = r_tok = retries = 0
         else:
             mode = "question_verify" if intent == "QUESTION_VERIFY" else "claim_verify"
             dec_vars: dict[str, Any] = {"mode": mode, "user_input": ctx.req.user_input}
@@ -330,10 +336,6 @@ def build_verification_graph(ctx: RunContext):
                 dec_vars["conversation_history"] = ctx.req.conversation_history
             prompt = render_prompt("decomposer", dec_vars)
             res = await ctx.complete_json("decomposer", prompt, DecomposeOutput)
-            ctx.record_llm(res)
-            p_tok, c_tok = res.prompt_tokens, res.completion_tokens
-            r_tok = getattr(res, "reasoning_tokens", 0)
-            retries = getattr(res, "retry_count", 0)
             raw_units = res.data.units[:5] or []
             if not raw_units:
                 units = [{
@@ -356,8 +358,7 @@ def build_verification_graph(ctx: RunContext):
         ctx.add_trace(
             "decomposer", started_offset_ms=started,
             payload={"unit_count": len(units), "skipped_count": len(skipped)},
-            prompt_tokens=p_tok, completion_tokens=c_tok,
-            reasoning_tokens=r_tok, retry_count=retries,
+            llm=res, prompt=prompt,
         )
         await ctx.emit("decomposed", {"units": units, "skipped_sentences": skipped})
         return {"units": units, "skipped_sentences": skipped}
@@ -425,13 +426,12 @@ def build_verification_graph(ctx: RunContext):
             return [_cand_to_dict(c) for c in r1.candidates], False
 
         rw_started = ctx.now_ms()
-        rw_res = None
+        rw_res = rw_prompt = None
         if trigger == "missing_target":
             rewritten = targeted_query(query, targets, missing)
         else:
             rw_prompt = render_prompt("query_rewriter", {"item_text": query, "gap_note": gap_note})
             rw_res = await ctx.complete_json("query_rewriter", rw_prompt, RewriteOutput)
-            ctx.record_llm(rw_res)
             rewritten = rw_res.data.rewritten_query
         await ctx.emit(
             "unit_status",
@@ -463,10 +463,7 @@ def build_verification_graph(ctx: RunContext):
             top_candidates=[c.to_trace_dict() for c in merged.trace_candidates[:8]],
             payload={**merge_info, "trigger": trigger, "r2_ev_ids": [c.ev_id for c in r2.candidates],
                      "selected_ev_ids": [c.ev_id for c in merged.candidates]},
-            prompt_tokens=getattr(rw_res, "prompt_tokens", 0),
-            completion_tokens=getattr(rw_res, "completion_tokens", 0),
-            reasoning_tokens=getattr(rw_res, "reasoning_tokens", 0),
-            retry_count=getattr(rw_res, "retry_count", 0),
+            llm=rw_res, prompt=rw_prompt,
         )
         short_circuit = merged.top_score < ctx.low_conf
         return [_cand_to_dict(c) for c in merged.candidates], short_circuit
@@ -538,13 +535,10 @@ def build_verification_graph(ctx: RunContext):
                 {"mode": ctx.cfg.mode, "user_input": unit["item_text"], "evidence_items": ev_items},
             )
             ab_res = await ctx.complete_json("ablation_direct", ab_prompt, AblationDirectOutput)
-            ctx.record_llm(ab_res)
             ctx.add_trace(
                 "ablation_direct", started_offset_ms=v_started, sub_item_id=item_id,
                 payload={"verdict": ab_res.data.verdict},
-                prompt_tokens=ab_res.prompt_tokens, completion_tokens=ab_res.completion_tokens,
-                reasoning_tokens=getattr(ab_res, "reasoning_tokens", 0),
-                retry_count=getattr(ab_res, "retry_count", 0),
+                llm=ab_res, prompt=ab_prompt,
             )
             verdict = {
                 "item_id": item_id, "seq_no": unit["seq_no"],
@@ -579,7 +573,6 @@ def build_verification_graph(ctx: RunContext):
             },
         )
         v_res = await ctx.complete_json("verifier", v_prompt, VerifierOutput)
-        ctx.record_llm(v_res)
         error = decision_error(v_res.data, unit["item_type"], local_alias_map)
         decision = v_res.data if not error else VerifierOutput(
             verdict="INSUFFICIENT", rationale="核查未完成，模型返回的证据与裁决不一致。",
@@ -593,9 +586,7 @@ def build_verification_graph(ctx: RunContext):
                           "applicability": s.applicability, "stance": s.stance}
                          for s in v_res.data.doc_stances
                      ]},
-            prompt_tokens=v_res.prompt_tokens, completion_tokens=v_res.completion_tokens,
-            reasoning_tokens=getattr(v_res, "reasoning_tokens", 0),
-            retry_count=getattr(v_res, "retry_count", 0),
+            llm=v_res, prompt=v_prompt,
         )
         verdict = {
             "item_id": item_id, "seq_no": unit["seq_no"],
@@ -761,16 +752,13 @@ def build_verification_graph(ctx: RunContext):
                     )
                     break
                 raise
-            ctx.record_llm(s_res)
             syn_out = s_res.data
             cleaned_md = sanitize_answer_markdown(syn_out.answer_markdown)
             ctx.add_trace(
                 "synthesizer" if attempt == 0 else "synthesizer_revise",
                 started_offset_ms=s_t0,
                 payload={"revision_no": attempt},
-                prompt_tokens=s_res.prompt_tokens, completion_tokens=s_res.completion_tokens,
-                reasoning_tokens=getattr(s_res, "reasoning_tokens", 0),
-                retry_count=getattr(s_res, "retry_count", 0),
+                llm=s_res, prompt=s_prompt,
             )
 
             await ctx.emit(
@@ -811,14 +799,11 @@ def build_verification_graph(ctx: RunContext):
                     payload={"revision_no": attempt, "execution_error": type(exc).__name__},
                 )
                 break
-            ctx.record_llm(f_res)
             ctx.add_trace(
                 "faithfulness_auditor", started_offset_ms=f_t0,
                 payload={"passed": f_res.data.passed, "hard_ok": hard_ok, "revision_no": attempt,
                          "hard_issues": hard_issues},
-                prompt_tokens=f_res.prompt_tokens, completion_tokens=f_res.completion_tokens,
-                reasoning_tokens=getattr(f_res, "reasoning_tokens", 0),
-                retry_count=getattr(f_res, "retry_count", 0),
+                llm=f_res, prompt=f_prompt,
             )
             all_issues = hard_issues + list(f_res.data.issues)
             audit_ok = hard_ok and f_res.data.passed
