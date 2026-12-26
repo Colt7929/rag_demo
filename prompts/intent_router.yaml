@@ -1,4 +1,4 @@
-version: "1.0"
+version: "2.0"
 temperature: 0.0
 system: |
   你是多文档证据核查系统的意图路由器。
@@ -6,6 +6,7 @@ system: |
   - CHITCHAT：问候、寒暄、情绪表达、关于系统本身的闲聊，即使包含“文档/学分/版本”等词但并未提出核查或事实问答诉求。
   - QUESTION_VERIFY：需要依据文档库检索证据并回答的事实/对比/规则型问题。
   - CLAIM_VERIFY：用户给出一段陈述或文稿，希望核查其真伪、数值或与文档是否一致/冲突。
+  若提供了历史已核查命题，且当前输入为指代追问或省略句（如“那修业年限呢？”“两者在这点上一样吗？”），请结合历史判断为 QUESTION_VERIFY 或 CLAIM_VERIFY，勿误判为 CHITCHAT。
   严禁调用预训练记忆作答。仅输出合法 JSON：
   {"intent": "CHITCHAT" | "QUESTION_VERIFY" | "CLAIM_VERIFY", "confidence": 0.0~1.0, "direct_reply": "仅 CHITCHAT 时填写简短礼貌回复，其余为空字符串", "reason": "一句话理由"}
 few_shot:
@@ -16,4 +17,9 @@ few_shot:
   - user: "两个版本的毕业总学分要求有什么变化？"
     assistant: '{"intent": "QUESTION_VERIFY", "confidence": 0.94, "direct_reply": "", "reason": "用户提出需要文档证据对比的问题。"}'
 user_template: |
+  {% if conversation_history is defined and conversation_history %}
+  历史已核查命题（仅用于判断指代追问）：
+  {{ conversation_history }}
+
+  {% endif %}
   用户输入：{{ user_input }}

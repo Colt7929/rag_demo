@@ -103,7 +103,9 @@ async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
         doc_version="v1", effective_date=None, section_title=None,
         page_no=None, content="无关内容。", rerank_score=0.20,
     )
-    r_low = RetrievalResult(candidates=[low_cand], trace_candidates=[low_cand], top_score=0.20)
+    r_low = RetrievalResult(
+        candidates=[low_cand], trace_candidates=[low_cand], top_score=0.20, available_doc_count=1
+    )
 
     def handler(role, _rendered, _n):
         if role == "intent_router":
@@ -292,3 +294,191 @@ async def test_flush_traces_failure_does_not_lose_or_duplicate(
         assert len(step_indices) >= 1
         assert len(step_indices) == len(set(step_indices))
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_empty_scope_short_circuits_with_zero_llm_calls() -> None:
+    def handler(role, _r, _n):
+        if role == "decomposer":
+            return DecomposeOutput(units=[AtomicUnit(item_text="总学分160。", item_type="claim")])
+        raise AssertionError(f"Unexpected LLM role on empty scope: {role}")
+
+    gw = FakeGateway(handler)
+    ret = FakeRetriever(RetrievalResult(available_doc_count=0))
+
+    res_offline = await run_verification_sync(
+        VerificationRequest(
+            user_input="总学分160。", force_mode="claim_verify", pipeline_mode="full"
+        ),
+        gateway=gw, retriever=ret,
+    )
+    assert gw.calls == ["decomposer"]
+    assert res_offline.overall_verdict == "INSUFFICIENT"
+    assert res_offline.suggested_questions == []
+
+    gw.calls.clear()
+    res_empty_kb = await run_verification_sync(
+        VerificationRequest(
+            user_input="总学分160。", force_mode="claim_verify", pipeline_mode="full",
+            session_id="s1", has_ready_docs=False,
+        ),
+        gateway=gw, retriever=ret,
+    )
+    assert gw.calls == ["decomposer"]
+    assert res_empty_kb.suggested_questions == []
+
+    gw.calls.clear()
+    res_empty_proj = await run_verification_sync(
+        VerificationRequest(
+            user_input="总学分160。", force_mode="claim_verify", pipeline_mode="full",
+            session_id="s1", has_ready_docs=True,
+        ),
+        gateway=gw, retriever=ret,
+    )
+    assert gw.calls == ["decomposer"]
+    assert 1 <= len(res_empty_proj.suggested_questions) <= 3
+
+
+def test_build_conversation_history_and_sanitize_markdown() -> None:
+    from src.core.orchestrator.helpers import (
+        build_conversation_history,
+        sanitize_answer_markdown,
+    )
+
+    assert build_conversation_history([]) is None
+    assert build_conversation_history([{"status": "FAILED", "routed_intent": "CLAIM_VERIFY", "user_input": "x"}]) is None
+    assert build_conversation_history([{"status": "COMPLETED", "routed_intent": "CHITCHAT", "user_input": "hi"}]) is None
+
+    long_q = "问" * 200
+    turns = [
+        {"turn_index": i, "status": "COMPLETED", "routed_intent": "QUESTION_VERIFY",
+         "user_input": f"{i}-{long_q}",
+         "verdicts": [{"item_text": f"命题{i}内容" + "字" * 60, "verdict": "SUPPORTED"}]}
+        for i in range(1, 6)
+    ]
+    turns.append({"turn_index": 6, "status": "COMPLETED", "routed_intent": "CHITCHAT", "user_input": "谢谢"})
+    hist = build_conversation_history(turns)
+    assert hist is not None
+    assert len(hist) <= 800
+    assert "第1轮" not in hist and "第2轮" not in hist
+    assert "第3轮" in hist and "第5轮" in hist
+    assert "谢谢" not in hist
+    assert "证据支持" in hist and "SUPPORTED" not in hist
+
+    # Overflow >800 chars MUST preserve the newest turn(s) and drop oldest turns first
+    big_turns = [
+        {"turn_index": i, "status": "COMPLETED", "routed_intent": "QUESTION_VERIFY",
+         "user_input": f"Q{i}-" + "问" * 150,
+         "verdicts": [{"item_text": f"命题{i}\n换行" + "证" * 150, "verdict": "SUPPORTED"} for _ in range(2)]}
+        for i in (3, 4, 5)
+    ]
+    big_hist = build_conversation_history(big_turns)
+    assert big_hist is not None and len(big_hist) <= 800
+    assert "第5轮" in big_hist and "命题5 换行" in big_hist
+    assert "第3轮" not in big_hist
+    # Single turn exceeding max_total_chars truncates cleanly to <=max_total_chars
+    one_big = build_conversation_history([big_turns[-1]], max_total_chars=120)
+    assert one_big is not None and len(one_big) <= 120 and one_big.endswith("…")
+    assert build_conversation_history(big_turns, max_total_chars=0) is None
+
+    raw = "### 核查结论（定向修订）： **支持 PDF/API/SQL/TCP 协议核查 [E1]。**\n正文保持 API 与 SQL 不变。"
+    cleaned = sanitize_answer_markdown(raw)
+    assert not cleaned.startswith("### 核查结论（定向修订）")
+    for term in ("PDF", "API", "SQL", "TCP"):
+        assert term in cleaned
+    assert sanitize_answer_markdown("核查结论（定向修订）: 保留 API") == "保留 API"
+    mid_body = "首段。\n### 核查结论（定向修订）：保留中段标题。"
+    assert sanitize_answer_markdown(mid_body) == mid_body
+    untouched = "普通段落：保留 PDF、API、SQL 和 TCP。"
+    assert sanitize_answer_markdown(untouched) == untouched
+
+
+@pytest.mark.asyncio
+async def test_cove_history_and_symbol_isolation_and_mode_gated_suggestions() -> None:
+    seen_prompts: dict[str, str] = {}
+    marker = "HIST_MARKER_2023_CREDITS"
+
+    def handler(role, rendered, _n):
+        seen_prompts[role] = "\n".join(m["content"] for m in rendered.messages)
+        if role == "intent_router":
+            return IntentOutput(intent="QUESTION_VERIFY")
+        if role == "decomposer":
+            return DecomposeOutput(units=[AtomicUnit(item_text="2023级修业年限是多少？", item_type="question")])
+        if role == "verifier":
+            return VerifierOutput(
+                verdict="CONFLICTING",
+                conflict_type="temporal_version",
+                conflict_point="2023版4年与2025版5年不一致",
+                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")],
+                rationale="版本差异。",
+            )
+        if role == "synthesizer":
+            return SynthesizerOutput(
+                answer_markdown="### 核查结论（定向修订）：**修业年限为4年（PDF/API 可查） [E1]。**",
+                referenced_quotes=[ReferencedQuote(alias="E1", quoted_span="修业年限为4年")],
+                suggested_questions=[
+                    " 2025级修业年限有变化吗？ ", "2025级修业年限有变化吗？", "弹性学习年限最长几年？",
+                ],
+            )
+        if role == "faithfulness_auditor":
+            return FaithfulnessAuditOutput(passed=True)
+        if role == "ablation_direct":
+            return AblationDirectOutput(verdict="SUPPORTED", answer_markdown="ok", referenced_quotes=[])
+        raise AssertionError(f"Unexpected role: {role}")
+
+    cand = RetrievedCandidate(
+        ev_id="D1_P001_S001", doc_id="d1", doc_name="a.pdf",
+        doc_version="2023", effective_date="2023-09-01", section_title=None,
+        page_no=1, content="本科基本修业年限为4年。", rerank_score=0.92,
+    )
+    ret = FakeRetriever(RetrievalResult(candidates=[cand], trace_candidates=[cand], top_score=0.92, available_doc_count=1))
+    gw = FakeGateway(handler)
+    res_full = await run_verification_sync(
+        VerificationRequest(
+            user_input="那修业年限呢？", pipeline_mode="full",
+            session_id="sess-1", conversation_history=marker, has_ready_docs=True,
+        ),
+        gateway=gw, retriever=ret,
+    )
+    assert marker in seen_prompts["intent_router"]
+    assert marker in seen_prompts["decomposer"]
+    for isolated in ("verifier", "synthesizer", "faithfulness_auditor"):
+        assert marker not in seen_prompts[isolated]
+    for isolated in ("synthesizer", "faithfulness_auditor"):
+        for enum_tok in (
+            "_I01", "SUPPORTED", "REFUTED", "CONFLICTING", "INSUFFICIENT",
+            "temporal_version", "numeric_scope", "factual_opposite",
+        ):
+            assert enum_tok not in seen_prompts[isolated]
+    assert "(a.pdf 2023 2023-09-01)" in seen_prompts["faithfulness_auditor"]
+    assert "### 核查结论（定向修订）" not in seen_prompts["faithfulness_auditor"]
+    assert not res_full.final_answer.startswith("### 核查结论（定向修订）")
+    assert "PDF/API" in res_full.final_answer
+    assert res_full.suggested_questions == [
+        "2025级修业年限有变化吗？", "弹性学习年限最长几年？",
+    ]
+    # Offline (session_id=None) and ablation modes return []
+    res_offline = await run_verification_sync(
+        VerificationRequest(user_input="那修业年限呢？", pipeline_mode="full", session_id=None),
+        gateway=gw, retriever=ret,
+    )
+    assert res_offline.suggested_questions == []
+    res_ab = await run_verification_sync(
+        VerificationRequest(
+            user_input="那修业年限呢？", pipeline_mode="b3_decompose",
+            session_id="sess-1", has_ready_docs=True,
+        ),
+        gateway=gw, retriever=ret,
+    )
+    assert res_ab.suggested_questions == []
+    # CHITCHAT static prompts depend on has_ready_docs
+    res_chat_docs = await run_verification_sync(
+        VerificationRequest(user_input="你好", session_id="sess-1", has_ready_docs=True),
+        gateway=gw, retriever=ret,
+    )
+    res_chat_empty = await run_verification_sync(
+        VerificationRequest(user_input="你好", session_id="sess-1", has_ready_docs=False),
+        gateway=gw, retriever=ret,
+    )
+    assert 1 <= len(res_chat_docs.suggested_questions) <= 3
+    assert res_chat_empty.suggested_questions == []

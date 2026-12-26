@@ -2,22 +2,19 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence } from "motion/react";
 import { useNavigate, useParams } from "react-router-dom";
-import { Eye, Loader2, Search, Trash2, Upload } from "lucide-react";
+import { Search, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { apiClient, extractApiError } from "@/api/client";
-import type { DocumentItem } from "@/api/types";
-import { formatLocalDateTime } from "@/lib/format";
+import type { DocumentItem, DocumentUpdateRequest, ProjectItem } from "@/api/types";
 import { ChunkDrawer } from "@/components/ChunkDrawer";
+import { CompactUploadBar } from "@/components/library/CompactUploadBar";
+import { DocumentRow } from "@/components/library/DocumentRow";
+import { ProjectBar } from "@/components/library/ProjectBar";
+import { ProjectDeleteDialog, ProjectFormDialog } from "@/components/library/ProjectDialogs";
+import { UploadConfirmDialog, type PendingFile } from "@/components/library/UploadConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-
-interface PendingFile {
-  file: File;
-  version: string;
-  effectiveDate: string;
-  error?: string;
-}
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 export function LibraryPage() {
   const { docId } = useParams<{ docId?: string }>();
@@ -28,19 +25,47 @@ export function LibraryPage() {
   const [dragging, setDragging] = React.useState(false);
   const [pending, setPending] = React.useState<PendingFile[]>([]);
   const [uploading, setUploading] = React.useState(false);
+  const [selectedProject, setSelectedProject] = React.useState("");
+  const [uploadProjectId, setUploadProjectId] = React.useState("");
+  const [uploadVersion, setUploadVersion] = React.useState("");
+  const [uploadEffectiveDate, setUploadEffectiveDate] = React.useState("");
   const [search, setSearch] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState("");
   const [sort, setSort] = React.useState("created_at_desc");
   const [deleteTarget, setDeleteTarget] = React.useState<DocumentItem | null>(null);
+  const [projectDialog, setProjectDialog] = React.useState<{
+    open: boolean;
+    mode: "create" | "rename";
+    target?: ProjectItem | null;
+  }>({ open: false, mode: "create" });
+  const [deleteProjectTarget, setDeleteProjectTarget] = React.useState<ProjectItem | null>(null);
+
+  const { data: projects = [] } = useQuery({
+    queryKey: ["projects"],
+    queryFn: async () => {
+      const { data, error } = await apiClient.GET("/api/projects");
+      if (error) return [];
+      return data ?? [];
+    },
+  });
+
+  const { data: allDocs = [] } = useQuery({
+    queryKey: ["documents", "count"],
+    queryFn: async () => {
+      const { data } = await apiClient.GET("/api/documents");
+      return data ?? [];
+    },
+  });
 
   const { data: docs = [], isLoading } = useQuery({
-    queryKey: ["documents", statusFilter, sort, search],
+    queryKey: ["documents", statusFilter, sort, search, selectedProject],
     queryFn: async () => {
       const { data } = await apiClient.GET("/api/documents", {
         params: {
           query: {
             ...(statusFilter ? { status: statusFilter } : {}),
             ...(search.trim() ? { q: search.trim() } : {}),
+            ...(selectedProject ? { project_id: selectedProject } : {}),
             sort,
           },
         },
@@ -53,18 +78,25 @@ export function LibraryPage() {
     },
   });
 
+  const totalDocCount = Math.max(allDocs.length, docs.length);
+  const unassignedCount = allDocs.filter((d) => !d.project_id).length;
+  const hasActiveFilters = Boolean(search.trim() || statusFilter || selectedProject);
+
+  const handleSelectProject = (val: string) => {
+    setSelectedProject(val);
+    setUploadProjectId(val && val !== "unassigned" ? val : "");
+  };
+
   const activeDoc = React.useMemo(() => {
     if (!docId) return null;
-    const hit = docs.find((d) => d.doc_id === docId);
+    const hit = docs.find((d) => d.doc_id === docId) ?? allDocs.find((d) => d.doc_id === docId);
     if (hit) return hit;
-    const all = qc.getQueryData<DocumentItem[]>(["documents", "", "created_at_desc", ""]);
-    const fromCache = all?.find((d) => d.doc_id === docId);
-    if (fromCache) return fromCache;
     return {
       doc_id: docId,
       doc_seq: 0,
       filename: docId.slice(0, 8),
       file_type: "",
+      project_id: null,
       status: "READY",
       index_stage: null,
       index_progress: 100,
@@ -74,16 +106,18 @@ export function LibraryPage() {
       char_count: 0,
       created_at: "",
     } as DocumentItem;
-  }, [docId, docs, qc]);
+  }, [docId, docs, allDocs]);
 
   const queueFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const next: PendingFile[] = Array.from(fileList).map((f) => ({
-      file: f,
-      version: "",
-      effectiveDate: "",
-    }));
-    setPending(next);
+    setPending(
+      Array.from(fileList).map((f) => ({
+        file: f,
+        projectId: uploadProjectId,
+        version: uploadVersion.trim(),
+        effectiveDate: uploadEffectiveDate.trim(),
+      })),
+    );
   };
 
   const handleUploadAll = async () => {
@@ -92,6 +126,7 @@ export function LibraryPage() {
     for (const item of pending) {
       const fd = new FormData();
       fd.append("file", item.file);
+      if (item.projectId) fd.append("project_id", item.projectId);
       if (item.version.trim()) fd.append("doc_version", item.version.trim());
       if (item.effectiveDate.trim()) fd.append("effective_date", item.effectiveDate.trim());
       try {
@@ -116,6 +151,12 @@ export function LibraryPage() {
     setUploading(false);
     setPending(remaining);
     void qc.invalidateQueries({ queryKey: ["documents"] });
+    void qc.invalidateQueries({ queryKey: ["projects"] });
+  };
+
+  const refreshLibrary = () => {
+    void qc.invalidateQueries({ queryKey: ["documents"] });
+    void qc.invalidateQueries({ queryKey: ["projects"] });
   };
 
   const deleteMutation = useMutation({
@@ -130,28 +171,93 @@ export function LibraryPage() {
       toast.success("文档及对应索引已删除，历史报告快照保留。");
       setDeleteTarget(null);
       if (docId === id) navigate("/library");
-      void qc.invalidateQueries({ queryKey: ["documents"] });
+      refreshLibrary();
     },
     onError: () => toast.error("删除失败，请重试。"),
   });
+
+  const updateDocMutation = useMutation({
+    mutationFn: async ({ id, body }: { id: string; body: DocumentUpdateRequest }) => {
+      const { error } = await apiClient.PATCH("/api/documents/{doc_id}", {
+        params: { path: { doc_id: id } },
+        body,
+      });
+      if (error) throw new Error(extractApiError(error, "更新失败"));
+    },
+    onSuccess: () => {
+      toast.success("文档信息已更新");
+      refreshLibrary();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : "更新失败，请重试。"),
+  });
+
+  const saveProjectMutation = useMutation({
+    mutationFn: async ({ name, description }: { name: string; description: string }) => {
+      if (projectDialog.mode === "rename" && projectDialog.target) {
+        const { error } = await apiClient.PATCH("/api/projects/{project_id}", {
+          params: { path: { project_id: projectDialog.target.project_id } },
+          body: { name, description: description || null },
+        });
+        if (error) throw new Error(extractApiError(error, "重命名失败"));
+        return "rename";
+      }
+      const { error } = await apiClient.POST("/api/projects", {
+        body: { name, description: description || null },
+      });
+      if (error) throw new Error(extractApiError(error, "创建失败"));
+      return "create";
+    },
+    onSuccess: (mode) => {
+      toast.success(mode === "create" ? "已创建项目" : "已重命名项目");
+      setProjectDialog({ open: false, mode: "create" });
+      refreshLibrary();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : "操作失败"),
+  });
+
+  const deleteProjectMutation = useMutation({
+    mutationFn: async (projectId: string) => {
+      const { error } = await apiClient.DELETE("/api/projects/{project_id}", {
+        params: { path: { project_id: projectId } },
+      });
+      if (error) throw new Error("删除项目失败");
+      return projectId;
+    },
+    onSuccess: (projectId) => {
+      toast.success("已删除项目，相关文档已归回未分类");
+      if (selectedProject === projectId) handleSelectProject("");
+      setDeleteProjectTarget(null);
+      refreshLibrary();
+    },
+    onError: () => toast.error("删除项目失败，请重试。"),
+  });
+
+  const clearFilters = () => {
+    setSearch("");
+    setStatusFilter("");
+    handleSelectProject("");
+  };
 
   return (
     <TooltipProvider delayDuration={150}>
       <div
         className="relative flex h-full w-full flex-col overflow-hidden ev-page-enter"
         onDragEnter={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           dragDepthRef.current += 1;
           setDragging(true);
         }}
         onDragOver={(e) => {
-          e.preventDefault();
+          if (e.dataTransfer.types.includes("Files")) e.preventDefault();
         }}
         onDragLeave={() => {
+          if (dragDepthRef.current === 0) return;
           dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
           if (dragDepthRef.current === 0) setDragging(false);
         }}
         onDrop={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           dragDepthRef.current = 0;
           setDragging(false);
@@ -163,43 +269,61 @@ export function LibraryPage() {
             <div className="rounded-[14px] border-2 border-dashed border-[var(--color-accent)] bg-white/95 px-8 py-6 text-center shadow-[var(--shadow-e2)]">
               <Upload className="mx-auto h-8 w-8 text-[var(--color-accent)]" />
               <p className="mt-2 text-[15px] font-semibold text-[var(--color-text)]">
-                松开以上传 .md / .txt / 文本型 .pdf
+                松开以上传 .pdf / .md / .txt（≤ 20 MB）
               </p>
             </div>
           </div>
         )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".md,.txt,.pdf"
+          className="hidden"
+          onChange={(e) => {
+            queueFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
 
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-card)] px-6">
-          <div>
-            <h1 className="text-[17px] font-semibold text-[var(--color-text)]">文档库</h1>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept=".md,.txt,.pdf"
-              className="hidden"
-              onChange={(e) => {
-                queueFiles(e.target.files);
-                e.target.value = "";
-              }}
-            />
-            <Button variant="primary" size="sm" onClick={() => fileInputRef.current?.click()}>
-              <Upload className="h-3.5 w-3.5" /> 上传文档
-            </Button>
-          </div>
+        <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-[var(--color-border)] bg-[var(--color-card)] px-6">
+          <h1 className="text-[17px] font-semibold text-[var(--color-text)]">文档库管理</h1>
+          <span className="font-mono text-[12px] tabular-nums text-[var(--color-text-muted)]">
+            共 {totalDocCount} 份文档
+          </span>
         </header>
 
+        <ProjectBar
+          projects={projects}
+          selectedProject={selectedProject}
+          totalDocCount={totalDocCount}
+          unassignedCount={unassignedCount}
+          onSelectProject={handleSelectProject}
+          onCreateProject={() => setProjectDialog({ open: true, mode: "create" })}
+          onRenameProject={(p) => setProjectDialog({ open: true, mode: "rename", target: p })}
+          onDeleteProject={(p) => setDeleteProjectTarget(p)}
+        />
+
+        <CompactUploadBar
+          projects={projects}
+          defaultProjectId={uploadProjectId}
+          defaultVersion={uploadVersion}
+          defaultEffectiveDate={uploadEffectiveDate}
+          onChangeProject={setUploadProjectId}
+          onChangeVersion={setUploadVersion}
+          onChangeEffectiveDate={setUploadEffectiveDate}
+          onTriggerUpload={() => fileInputRef.current?.click()}
+        />
+
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-bg)] px-6 py-2.5 text-[12px]">
-          <div className="relative w-60">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--color-text-muted)]" />
+          <div className="flex h-7 w-60 items-center gap-1.5 rounded-[6px] border border-[var(--color-border)] bg-white px-2 focus-within:border-[var(--color-border-strong)] transition-colors">
+            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-muted)]" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索文件名…"
-              className="h-7 w-full rounded-[6px] border border-[var(--color-border)] bg-white pl-8 pr-2"
+              className="h-full w-full bg-transparent text-[12px] text-[var(--color-text)] placeholder:text-[var(--color-text-muted)] outline-none"
             />
           </div>
           <select
@@ -232,100 +356,58 @@ export function LibraryPage() {
               <div className="skeleton h-10 w-full" />
             </div>
           ) : docs.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-card)] py-16 text-center">
-              <Upload className="h-8 w-8 text-[var(--color-text-muted)]" />
-              <p className="mt-3 text-[14px] font-medium text-[var(--color-text)]">
-                拖拽或点击上传至少两份相关文档
-              </p>
-              <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
-                支持 .md / .txt / 文本型 .pdf，单文件不超过 20 MB
-              </p>
-            </div>
+            totalDocCount === 0 && !hasActiveFilters ? (
+              <div className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-card)] py-16 text-center">
+                <Upload className="h-8 w-8 text-[var(--color-text-muted)]" />
+                <p className="mt-3 text-[14px] font-medium text-[var(--color-text)]">
+                  知识库为空，拖拽或点击上方上传至少两份相关文档
+                </p>
+                <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
+                  支持 .pdf / .md / .txt，单文件不超过 20 MB
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center rounded-[12px] border border-[var(--color-border)] bg-[var(--color-card)] py-14 text-center">
+                <p className="text-[14px] font-medium text-[var(--color-text)]">未找到匹配文档</p>
+                <p className="mt-1 text-[12px] text-[var(--color-text-muted)]">
+                  当前项目、状态或搜索条件下暂无文档。
+                </p>
+                <Button variant="secondary" size="sm" className="mt-3" onClick={clearFilters}>
+                  清空筛选
+                </Button>
+              </div>
+            )
           ) : (
             <div className="overflow-x-auto rounded-[10px] border border-[var(--color-border)] bg-[var(--color-card)]">
               <table className="w-full text-left text-[13px]">
                 <thead className="bg-[var(--color-subtle)] text-[12px] text-[var(--color-text-secondary)]">
                   <tr>
-                    <th className="px-3 py-2.5 font-medium">名称</th>
-                    <th className="px-3 py-2.5 font-medium">类型</th>
-                    <th className="px-3 py-2.5 font-medium">版本</th>
-                    <th className="px-3 py-2.5 font-medium">生效日期</th>
-                    <th className="px-3 py-2.5 font-medium">状态</th>
-                    <th className="px-3 py-2.5 font-medium">父块/句组</th>
-                    <th className="px-3 py-2.5 font-medium">字数</th>
-                    <th className="px-3 py-2.5 font-medium">上传时间</th>
-                    <th className="px-3 py-2.5 font-medium text-right">操作</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">名称</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">类型</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">所属项目</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">版本</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">生效日期</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">状态</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">父块/句组</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">字数</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">上传时间</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">操作</th>
                   </tr>
                 </thead>
+
                 <tbody>
                   {docs.map((d) => (
-                    <tr key={d.doc_id} className="border-t border-[var(--color-border)] hover:bg-[var(--color-subtle)]/40">
-                      <td className="max-w-[240px] truncate px-3 py-2.5 font-medium text-[var(--color-text)]">
-                        {d.filename}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[12px] uppercase text-[var(--color-text-muted)]">
-                        {d.file_type}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[12px]">{d.doc_version || "—"}</td>
-                      <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums">{d.effective_date || "—"}</td>
-                      <td className="px-3 py-2.5">
-                        {d.status === "READY" ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-[#ecfdf5] px-1.5 py-0.5 text-[12px] text-[#047857]">
-                            已就绪
-                          </span>
-                        ) : d.status === "INDEXING" ? (
-                          <div className="w-28 space-y-1">
-                            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--color-accent)]">
-                              <Loader2 className="h-3 w-3 ev-spin" />
-                              {d.index_stage || "索引中"} {d.index_progress}%
-                            </span>
-                            <div className="h-1 w-full rounded bg-[var(--color-subtle)] overflow-hidden">
-                              <div
-                                className="h-full bg-[var(--color-accent)] transition-all"
-                                style={{ width: `${d.index_progress}%` }}
-                              />
-                            </div>
-                          </div>
-                        ) : (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="inline-flex items-center gap-1 rounded bg-[#fff1f2] px-1.5 py-0.5 text-[12px] text-[#be123c]">
-                                <span className="h-1.5 w-1.5 rounded-full bg-[#be123c]" />
-                                {d.status === "FAILED" ? "失败" : d.status}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent>{d.error_message || "索引失败"}</TooltipContent>
-                          </Tooltip>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums">
-                        {d.parent_count} / {d.evidence_count}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums">
-                        {d.char_count.toLocaleString()}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-[12px] tabular-nums text-[var(--color-text-muted)]">
-                        {formatLocalDateTime(d.created_at)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => navigate(`/library/${d.doc_id}`)}
-                          disabled={d.status !== "READY"}
-                        >
-                          <Eye className="h-3.5 w-3.5" /> 预览
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setDeleteTarget(d)}
-                          className="hover:text-[#be123c]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </td>
-                    </tr>
+                    <DocumentRow
+                      key={d.doc_id}
+                      doc={d}
+                      projects={projects}
+                      saving={updateDocMutation.isPending}
+                      onPreview={(id) => navigate(`/library/${id}`)}
+                      onDelete={setDeleteTarget}
+                      onSaveMetadata={async (id, body) => {
+                        await updateDocMutation.mutateAsync({ id, body });
+                      }}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -337,52 +419,32 @@ export function LibraryPage() {
           {activeDoc && <ChunkDrawer doc={activeDoc} onClose={() => navigate("/library")} />}
         </AnimatePresence>
 
-        <Dialog open={pending.length > 0} onOpenChange={(o) => !o && !uploading && setPending([])}>
-          <DialogContent>
-            <DialogTitle>确认上传文档（{pending.length} 份）</DialogTitle>
-            <DialogDescription>
-              可选填写版本号与生效日期，用于跨文档冲突时间轴展示（可留空）。
-            </DialogDescription>
-            <div className="mt-3 max-h-[50vh] space-y-3 overflow-y-auto pr-1">
-              {pending.map((p, i) => (
-                <div key={`${p.file.name}-${i}`} className="rounded-[8px] border border-[var(--color-border)] p-3 space-y-2">
-                  <p className="truncate text-[13px] font-medium text-[var(--color-text)]">{p.file.name}</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      value={p.version}
-                      onChange={(e) =>
-                        setPending((arr) =>
-                          arr.map((it, idx) => (idx === i ? { ...it, version: e.target.value } : it)),
-                        )
-                      }
-                      placeholder="版本，如 v2024"
-                      className="h-8 rounded-[6px] border border-[var(--color-border)] px-2 text-[12px]"
-                    />
-                    <input
-                      value={p.effectiveDate}
-                      onChange={(e) =>
-                        setPending((arr) =>
-                          arr.map((it, idx) => (idx === i ? { ...it, effectiveDate: e.target.value } : it)),
-                        )
-                      }
-                      placeholder="生效日，如 2024-09-01"
-                      className="h-8 rounded-[6px] border border-[var(--color-border)] px-2 text-[12px]"
-                    />
-                  </div>
-                  {p.error && <p className="text-[12px] text-[#be123c]">{p.error}</p>}
-                </div>
-              ))}
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <Button variant="secondary" size="sm" disabled={uploading} onClick={() => setPending([])}>
-                取消
-              </Button>
-              <Button variant="primary" size="sm" disabled={uploading} onClick={() => void handleUploadAll()}>
-                {uploading ? "上传中…" : "确认上传"}
-              </Button>
-            </div>
-          </DialogContent>
-        </Dialog>
+        <UploadConfirmDialog
+          pending={pending}
+          projects={projects}
+          uploading={uploading}
+          onUpdate={(idx, patch) =>
+            setPending((arr) => arr.map((it, i) => (i === idx ? { ...it, ...patch } : it)))
+          }
+          onClose={() => setPending([])}
+          onConfirm={() => void handleUploadAll()}
+        />
+
+        <ProjectFormDialog
+          open={projectDialog.open}
+          mode={projectDialog.mode}
+          initial={projectDialog.target}
+          submitting={saveProjectMutation.isPending}
+          onOpenChange={(o) => !o && setProjectDialog({ open: false, mode: "create" })}
+          onSubmit={(payload) => saveProjectMutation.mutate(payload)}
+        />
+
+        <ProjectDeleteDialog
+          project={deleteProjectTarget}
+          submitting={deleteProjectMutation.isPending}
+          onOpenChange={(o) => !o && setDeleteProjectTarget(null)}
+          onConfirm={(id) => deleteProjectMutation.mutate(id)}
+        />
 
         <Dialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
           <DialogContent>

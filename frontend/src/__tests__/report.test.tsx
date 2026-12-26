@@ -186,14 +186,17 @@ describe("ReportView, InspectorPanel & ConflictCard", () => {
             {
               trace_id: "t1", step_index: 1, node_name: "retriever_r1", round_no: 1,
               started_offset_ms: 0, duration_ms: 120, prompt_tokens: 0, completion_tokens: 0,
+              reasoning_tokens: 0, retry_count: 0,
             },
             {
               trace_id: "t2", step_index: 2, node_name: "retriever_r2", round_no: 2,
               started_offset_ms: 120, duration_ms: 80, prompt_tokens: 10, completion_tokens: 5,
+              reasoning_tokens: 0, retry_count: 0,
             },
             {
               trace_id: "t3", step_index: 3, node_name: "synthesizer_revise", round_no: 1,
               started_offset_ms: 200, duration_ms: 150, prompt_tokens: 50, completion_tokens: 20,
+              reasoning_tokens: 0, retry_count: 0,
             },
           ]}
         />

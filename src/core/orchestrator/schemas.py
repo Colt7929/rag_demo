@@ -18,10 +18,10 @@ PipelineMode = Literal["b0_direct", "b1_naive", "b2_hybrid", "b3_decompose", "fu
 
 
 class IntentOutput(BaseModel):
+    reason: str = ""
     intent: IntentType
     confidence: float = 0.9
     direct_reply: str = ""
-    reason: str = ""
 
 
 class AtomicUnit(BaseModel):
@@ -50,11 +50,11 @@ class RawDocStance(BaseModel):
 
 
 class VerifierOutput(BaseModel):
+    rationale: str = ""
+    doc_stances: list[RawDocStance] = Field(default_factory=list)
     verdict: VerdictType
     conflict_type: Optional[ConflictType] = None
     conflict_point: Optional[str] = None
-    doc_stances: list[RawDocStance] = Field(default_factory=list)
-    rationale: str = ""
 
 
 class ReferencedQuote(BaseModel):
@@ -65,18 +65,19 @@ class ReferencedQuote(BaseModel):
 class SynthesizerOutput(BaseModel):
     answer_markdown: str
     referenced_quotes: list[ReferencedQuote] = Field(default_factory=list)
+    suggested_questions: list[str] = Field(default_factory=list, max_length=3)
 
 
 class FaithfulnessAuditOutput(BaseModel):
-    passed: bool
     issues: list[str] = Field(default_factory=list)
+    passed: bool
 
 
 class AblationDirectOutput(BaseModel):
+    rationale: str = ""
     verdict: VerdictType
     answer_markdown: str
     referenced_quotes: list[ReferencedQuote] = Field(default_factory=list)
-    rationale: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,12 +103,15 @@ PIPELINE_CONFIGS: dict[str, PipelineConfig] = {
 class VerificationRequest:
     user_input: str
     selected_doc_ids: Optional[list[str]] = None
-    model_preset: Literal["balanced", "single"] = "balanced"
+    model_preset: str = "balanced"
     single_model_id: Optional[str] = None
     pipeline_mode: PipelineMode = "full"
     use_cache: bool = True
     force_mode: Optional[Literal["question_verify", "claim_verify"]] = None
     run_id: Optional[str] = None
+    session_id: Optional[str] = None
+    conversation_history: Optional[str] = None
+    has_ready_docs: Optional[bool] = None
 
 
 @dataclass
@@ -141,6 +145,8 @@ class VerificationResult:
     total_latency_ms: int = 0
     total_tokens: int = 0
     estimated_cost_cny: float = 0.0
+    billed_cost_cny: float = 0.0
     step_count: int = 0
     llm_call_count: int = 0
     summary_counts: dict[str, int] = field(default_factory=dict)
+    suggested_questions: list[str] = field(default_factory=list)

@@ -1,20 +1,23 @@
-"""Repository helpers for the 7 PostgreSQL core tables."""
+"""Repository helpers for the 9 PostgreSQL core tables."""
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from src.storage.models import (
     ClaimVerdict,
+    ConversationSession,
     Document,
     EvidenceChunk,
     ExecutionTrace,
     LLMCache,
     ParentChunk,
+    Project,
     VerificationRun,
 )
 
@@ -24,6 +27,8 @@ def list_documents(
     status: Optional[str] = None,
     q: Optional[str] = None,
     sort: str = "created_at_desc",
+    project_id: Optional[uuid.UUID] = None,
+    unassigned_only: bool = False,
 ) -> list[dict[str, Any]]:
     """List documents with SQL-aggregated parent and evidence chunk counts."""
     p_cnt = (
@@ -48,6 +53,10 @@ def list_documents(
 
     if status:
         stmt = stmt.where(Document.status == status)
+    if unassigned_only:
+        stmt = stmt.where(Document.project_id.is_(None))
+    elif project_id is not None:
+        stmt = stmt.where(Document.project_id == project_id)
     if q:
         like_pat = f"%{q}%"
         stmt = stmt.where(
@@ -69,6 +78,7 @@ def list_documents(
             "file_type": doc.file_type,
             "doc_version": doc.doc_version,
             "effective_date": doc.effective_date,
+            "project_id": doc.project_id,
             "status": doc.status,
             "index_stage": doc.index_stage,
             "index_progress": doc.index_progress,
@@ -215,6 +225,8 @@ def put_llm_cache(
     response_json: dict[str, Any],
     prompt_tokens: int,
     completion_tokens: int,
+    reasoning_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> None:
     if session.get(LLMCache, cache_key) is not None:
         return
@@ -228,5 +240,222 @@ def put_llm_cache(
             response_json=response_json,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cached_tokens=cached_tokens,
         )
     )
+
+
+def get_ready_doc_ids_for_project(session: Session, project_id: uuid.UUID) -> list[str]:
+    rows = session.execute(
+        select(Document.doc_id).where(
+            Document.status == "READY", Document.project_id == project_id
+        )
+    ).scalars()
+    return sorted(str(r) for r in rows)
+
+
+def get_document_item(session: Session, doc_id: uuid.UUID) -> Optional[dict[str, Any]]:
+    """Fetch a single document row with aggregated parent/evidence chunk counts."""
+    doc = session.get(Document, doc_id)
+    if doc is None:
+        return None
+    pc = session.execute(
+        select(func.count(ParentChunk.parent_id)).where(ParentChunk.doc_id == doc_id)
+    ).scalar_one()
+    ec = session.execute(
+        select(func.count(EvidenceChunk.ev_id)).where(EvidenceChunk.doc_id == doc_id)
+    ).scalar_one()
+    return {
+        "doc_id": doc.doc_id, "doc_seq": doc.doc_seq, "filename": doc.filename,
+        "file_type": doc.file_type, "doc_version": doc.doc_version,
+        "effective_date": doc.effective_date, "project_id": doc.project_id,
+        "status": doc.status, "index_stage": doc.index_stage,
+        "index_progress": doc.index_progress, "error_message": doc.error_message,
+        "parent_count": int(pc), "evidence_count": int(ec),
+        "char_count": doc.char_count, "created_at": doc.created_at,
+    }
+
+
+def list_projects(
+    session: Session, project_id: Optional[uuid.UUID] = None
+) -> list[dict[str, Any]]:
+    """List projects with SQL-aggregated document and READY document counts."""
+    counts = (
+        select(
+            Document.project_id,
+            func.count(Document.doc_id).label("doc_count"),
+            func.coalesce(
+                func.sum(case((Document.status == "READY", 1), else_=0)), 0
+            ).label("ready_doc_count"),
+        )
+        .where(Document.project_id.is_not(None))
+        .group_by(Document.project_id)
+        .subquery()
+    )
+    stmt = (
+        select(
+            Project,
+            func.coalesce(counts.c.doc_count, 0).label("doc_count"),
+            func.coalesce(counts.c.ready_doc_count, 0).label("ready_doc_count"),
+        )
+        .outerjoin(counts, Project.project_id == counts.c.project_id)
+        .order_by(Project.created_at.desc())
+    )
+    if project_id is not None:
+        stmt = stmt.where(Project.project_id == project_id)
+    return [
+        {
+            "project_id": p.project_id, "name": p.name, "description": p.description,
+            "doc_count": int(dc), "ready_doc_count": int(rc),
+            "created_at": p.created_at,
+        }
+        for p, dc, rc in session.execute(stmt).all()
+    ]
+
+
+def make_session_title(user_input: str, max_len: int = 40) -> str:
+    """Derive a concise single-line session title from the first prompt."""
+    clean = re.sub(r"\s+", " ", user_input).strip()
+    if len(clean) <= max_len:
+        return clean or "新会话"
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+def has_running_run_in_session(session: Session, session_id: uuid.UUID) -> bool:
+    row = session.execute(
+        select(VerificationRun.run_id)
+        .where(
+            VerificationRun.session_id == session_id,
+            VerificationRun.status == "RUNNING",
+        )
+        .limit(1)
+    ).first()
+    return row is not None
+
+
+def get_next_turn_index(session: Session, session_id: uuid.UUID) -> int:
+    cur = session.execute(
+        select(func.coalesce(func.max(VerificationRun.turn_index), 0)).where(
+            VerificationRun.session_id == session_id
+        )
+    ).scalar_one()
+    return int(cur) + 1
+
+
+def list_sessions(
+    session: Session,
+    *,
+    offset: int = 0,
+    limit: int = 30,
+    q: Optional[str] = None,
+    project_id: Optional[uuid.UUID] = None,
+    unassigned_only: bool = False,
+) -> list[dict[str, Any]]:
+    """List sessions with turn_count, latest_verdict, and latest summary_counts."""
+    stmt = select(ConversationSession).order_by(
+        ConversationSession.updated_at.desc(), ConversationSession.created_at.desc()
+    )
+    if unassigned_only:
+        stmt = stmt.where(ConversationSession.project_id.is_(None))
+    elif project_id is not None:
+        stmt = stmt.where(ConversationSession.project_id == project_id)
+    if q:
+        stmt = stmt.where(ConversationSession.title.ilike(f"%{q}%"))
+    sessions = session.execute(stmt.offset(offset).limit(limit)).scalars().all()
+    if not sessions:
+        return []
+    sids = [s.session_id for s in sessions]
+    runs = session.execute(
+        select(VerificationRun)
+        .where(VerificationRun.session_id.in_(sids))
+        .order_by(VerificationRun.turn_index.asc(), VerificationRun.created_at.asc())
+    ).scalars().all()
+    runs_by_sid: dict[uuid.UUID, list[VerificationRun]] = {sid: [] for sid in sids}
+    for r in runs:
+        if r.session_id is not None:
+            runs_by_sid[r.session_id].append(r)
+    latest_ids = [rs[-1].run_id for rs in runs_by_sid.values() if rs]
+    verdicts_by_run: dict[uuid.UUID, list[ClaimVerdict]] = {rid: [] for rid in latest_ids}
+    if latest_ids:
+        vs = session.execute(
+            select(ClaimVerdict).where(ClaimVerdict.run_id.in_(latest_ids))
+        ).scalars().all()
+        for v in vs:
+            verdicts_by_run[v.run_id].append(v)
+    return [_pack_session_summary(s, runs_by_sid[s.session_id], verdicts_by_run) for s in sessions]
+
+
+def _pack_session_summary(
+    sess: ConversationSession,
+    runs: list[VerificationRun],
+    verdicts_by_run: dict[uuid.UUID, list[ClaimVerdict]],
+) -> dict[str, Any]:
+    latest = runs[-1] if runs else None
+    counts = (
+        compute_summary_counts(verdicts_by_run.get(latest.run_id, []))
+        if latest is not None
+        else {"total": 0, "SUPPORTED": 0, "REFUTED": 0, "CONFLICTING": 0, "INSUFFICIENT": 0}
+    )
+    return {
+        "session_id": sess.session_id,
+        "title": sess.title,
+        "project_id": sess.project_id,
+        "turn_count": len(runs),
+        "latest_verdict": latest.overall_verdict if latest is not None else None,
+        "summary_counts": counts,
+        "updated_at": sess.updated_at,
+    }
+
+
+def recover_stale_running_runs(session: Session) -> int:
+    """Mark leftover RUNNING runs from an abrupt server crash as FAILED."""
+    rows = session.execute(
+        select(VerificationRun).where(VerificationRun.status == "RUNNING")
+    ).scalars().all()
+    for r in rows:
+        r.status = "FAILED"
+        r.error_message = "Server restarted"
+    if rows:
+        session.commit()
+    return len(rows)
+
+
+def get_session_history_turns(
+    session: Session, session_id: uuid.UUID, *, max_turns: int = 3
+) -> list[dict[str, Any]]:
+    """Fetch the last <=max_turns COMPLETED non-CHITCHAT turns with verdicts."""
+    runs = session.execute(
+        select(VerificationRun)
+        .where(
+            VerificationRun.session_id == session_id,
+            VerificationRun.status == "COMPLETED",
+            or_(
+                VerificationRun.routed_intent.is_(None),
+                VerificationRun.routed_intent != "CHITCHAT",
+            ),
+        )
+        .order_by(VerificationRun.turn_index.desc(), VerificationRun.created_at.desc())
+        .limit(max_turns)
+    ).scalars().all()
+    if not runs:
+        return []
+    runs.reverse()
+    rids = [r.run_id for r in runs]
+    vmap: dict[uuid.UUID, list[dict[str, Any]]] = {rid: [] for rid in rids}
+    for v in session.execute(
+        select(ClaimVerdict)
+        .where(ClaimVerdict.run_id.in_(rids))
+        .order_by(ClaimVerdict.seq_no.asc())
+    ).scalars():
+        vmap[v.run_id].append({"item_text": v.item_text, "verdict": v.verdict})
+    return [
+        {
+            "turn_index": r.turn_index,
+            "status": r.status,
+            "routed_intent": r.routed_intent,
+            "user_input": r.user_input,
+            "verdicts": vmap[r.run_id],
+        }
+        for r in runs
+    ]

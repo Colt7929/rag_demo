@@ -14,6 +14,31 @@ class ErrorResponse(BaseModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=255)
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=255)
+
+
+class ProjectItem(BaseModel):
+    project_id: str
+    name: str
+    description: Optional[str] = None
+    doc_count: int = 0
+    ready_doc_count: int = 0
+    created_at: datetime
+
+
+class DocumentUpdateRequest(BaseModel):
+    project_id: Optional[str] = None
+    doc_version: Optional[str] = Field(default=None, max_length=64)
+    effective_date: Optional[str] = Field(default=None, max_length=32)
+
+
 class DocumentUploadResponse(BaseModel):
     doc_id: str
     status: str = "INDEXING"
@@ -26,6 +51,7 @@ class DocumentItem(BaseModel):
     file_type: str
     doc_version: Optional[str] = None
     effective_date: Optional[str] = None
+    project_id: Optional[str] = None
     status: str
     index_stage: Optional[str] = None
     index_progress: int = 0
@@ -69,8 +95,10 @@ class EvidenceContextResponse(BaseModel):
 
 class VerifyStreamRequest(BaseModel):
     user_input: str = Field(min_length=1)
+    session_id: Optional[str] = None
+    project_id: Optional[str] = None
     selected_doc_ids: Optional[list[str]] = None
-    model_preset: Literal["balanced", "single"] = "balanced"
+    model_preset: str = "balanced"
     single_model_id: Optional[str] = None
     pipeline_mode: Literal["b0_direct", "b1_naive", "b2_hybrid", "b3_decompose", "full"] = "full"
     use_cache: bool = True
@@ -146,10 +174,15 @@ class TraceDetailItem(BaseModel):
     payload: Optional[dict[str, Any]] = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    retry_count: int = 0
 
 
 class RunDetailResponse(BaseModel):
     run_id: str
+    session_id: Optional[str] = None
+    turn_index: int = 1
+    project_id: Optional[str] = None
     user_input: str
     routed_intent: Optional[str] = None
     status: str
@@ -159,6 +192,7 @@ class RunDetailResponse(BaseModel):
     model_config_json: Optional[dict[str, Any]] = None
     skipped_sentences: list[dict[str, Any]] = Field(default_factory=list)
     final_answer: Optional[str] = None
+    suggested_questions: list[str] = Field(default_factory=list)
     citations: list[CitationSnapshot] = Field(default_factory=list)
     overall_verdict: Optional[str] = None
     audit_passed: Optional[bool] = None
@@ -167,9 +201,29 @@ class RunDetailResponse(BaseModel):
     total_latency_ms: Optional[int] = None
     total_tokens: int = 0
     estimated_cost_cny: float = 0.0
+    billed_cost_cny: float = 0.0
     created_at: datetime
     verdicts: list[VerdictDetailItem] = Field(default_factory=list)
     traces: list[TraceDetailItem] = Field(default_factory=list)
+
+
+class SessionSummaryItem(BaseModel):
+    session_id: str
+    title: str
+    project_id: Optional[str] = None
+    turn_count: int = 0
+    latest_verdict: Optional[str] = None
+    summary_counts: dict[str, int] = Field(default_factory=dict)
+    updated_at: datetime
+
+
+class SessionDetailResponse(BaseModel):
+    session_id: str
+    title: str
+    project_id: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+    turns: list[RunDetailResponse] = Field(default_factory=list)
 
 
 class CancelResponse(BaseModel):
@@ -184,12 +238,22 @@ class ModelInfoItem(BaseModel):
     input_price_per_1m: float
     output_price_per_1m: float
     supports_json_mode: bool
+    reasoning_capable: bool = False
+    default_thinking_level: str = "off"
     description: str = ""
+
+
+class PresetRoleDetail(BaseModel):
+    model: str
+    thinking_level: Optional[str] = None
+    thinking_budget: Optional[int] = None
+    max_output_tokens: Optional[int] = None
 
 
 class ModelsResponse(BaseModel):
     models: list[ModelInfoItem]
     presets: dict[str, dict[str, str]]
+    preset_details: dict[str, dict[str, PresetRoleDetail]] = Field(default_factory=dict)
 
 
 class HealthResponse(BaseModel):

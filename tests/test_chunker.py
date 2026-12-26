@@ -128,3 +128,21 @@ def test_corrupt_pdf_raises_document_parse_error() -> None:
 
     with pytest.raises(DocumentParseError):
         parse_document(b"%PDF-1.4\nnot a valid pdf body", "pdf")
+
+
+def test_normalize_text_strips_pdf_private_use_chars() -> None:
+    raw = "\uf0b7 总学分\uf06c要求\uf020160\uf8ff学分。\n\uf0d8 实践\uf000环节32学分。"
+    norm = normalize_text(raw)
+    assert norm == "总学分要求160学分。实践环节32学分。"
+    assert not any(0xF000 <= ord(ch) <= 0xF8FF for ch in norm)
+
+
+def test_normalize_text_strips_nul_control_and_surrogates() -> None:
+    raw = "A\x00B\x07C\x0cD\ud800E\uf06eF\tG\nH\r\nI"
+    norm = normalize_text(raw)
+    assert "\x00" not in norm
+    assert "\x07" not in norm
+    assert "\x0c" not in norm
+    assert "\ud800" not in norm
+    assert "\uf06e" not in norm
+    assert "ABCDEF G H I" == norm

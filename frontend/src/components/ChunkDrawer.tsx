@@ -23,6 +23,11 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
   const reqSeqRef = React.useRef(0);
 
   React.useEffect(() => {
+    setSearch("");
+    setDebouncedQ("");
+  }, [doc?.doc_id]);
+
+  React.useEffect(() => {
     const t = setTimeout(() => setDebouncedQ(search.trim()), 200);
     return () => clearTimeout(t);
   }, [search]);
@@ -79,14 +84,28 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
 
   return (
     <m.div
-      initial={{ opacity: 0, x: 24 }}
-      animate={{ opacity: 1, x: 0 }}
-      exit={{ opacity: 0, x: 24 }}
-      transition={{ duration: 0.32, ease: [0.32, 0.72, 0, 1] }}
-      className="fixed right-0 top-0 bottom-0 z-[40] flex w-[640px] max-w-[100vw] flex-col border-l border-[var(--color-border)] bg-[var(--color-card)] shadow-[var(--shadow-e3)]"
-      role="dialog"
-      aria-label={`切分预览：${doc.filename}`}
+      key="chunk-drawer-root"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.2 }}
+      className="fixed inset-0 z-[40] flex justify-end"
     >
+      <div
+        aria-hidden="true"
+        data-testid="chunk-drawer-backdrop"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/20"
+      />
+      <m.div
+        initial={{ opacity: 0, x: 24 }}
+        animate={{ opacity: 1, x: 0 }}
+        exit={{ opacity: 0, x: 24 }}
+        transition={{ duration: 0.32, ease: [0.32, 0.72, 0, 1] }}
+        className="relative flex h-full w-[640px] max-w-[100vw] flex-col border-l border-[var(--color-border)] bg-[var(--color-card)] shadow-[var(--shadow-e3)]"
+        role="dialog"
+        aria-label={`切分预览：${doc.filename}`}
+      >
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--color-border)] px-4">
         <div className="min-w-0">
           <p className="truncate text-[14px] font-semibold text-[var(--color-text)]">{doc.filename}</p>
@@ -108,7 +127,7 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="文内搜索切片…"
-            className="h-7 w-full rounded-[6px] border border-[var(--color-border)] pl-8 pr-2 text-[12px]"
+            className="h-7 w-full rounded-[6px] border border-[var(--color-border)] pl-8 pr-2 text-[12px] focus:border-[var(--color-border-strong)] focus:outline-none"
           />
         </div>
         <div className="flex items-center gap-3 text-[var(--color-text-secondary)]">
@@ -200,6 +219,7 @@ export function ChunkDrawer({ doc, onClose }: ChunkDrawerProps) {
           </div>
         )}
       </div>
+      </m.div>
     </m.div>
   );
 }

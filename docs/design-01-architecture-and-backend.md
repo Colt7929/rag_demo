@@ -47,23 +47,25 @@ evidence_verification_agent/
 ## 四、方式 PG-1 三路存储一致性设计
 
 - **职责分离与部署锁定（已确认）**：PostgreSQL 为唯一真相源；Chroma 仅存 `ev_id`、`doc_id` 与向量；`bm25s`（配 `jieba` 中文分词）仅存 `ev_id` 与分词索引。检索命中后批量查 PG 拿原文与偏移。部署采用 **Windows 原生本地安装 PostgreSQL 16/17**，经 `DATABASE_URL`（`postgresql+psycopg://...`）连接；安装时确保 UTF-8 编码且密码不含 `@/#/%` 等 URL 特殊字符。
-- **两阶段入库**：`documents.status` 状态机为 `INDEXING` → `READY` / `FAILED` / `DELETING`。上传返回 `202` 后进入单并发 GPU 队列（`asyncio.Semaphore(1)`，防并发爆显存）：① PG 写入 `INDEXING` 与父子块 → ② 批量编码 `upsert` Chroma（幂等 ID 为 `ev_id`）→ ③ 内存重建 BM25 并经读写锁 CoW 原子切指针后落盘 → ④ PG 置为 `READY`。
+- **两阶段入库**：`documents.status` 状态机为 `INDEXING` → `READY` / `FAILED` / `DELETING`。上传返回 `202` 后进入单并发 GPU 队列（`asyncio.Semaphore(1)`，防并发爆显存）：① PG 写入 `INDEXING` 与父子块 → ② 批量编码 `upsert` Chroma（幂等 ID 为 `ev_id`）→ ③ 内存重建 BM25 并经读写锁 CoW 原子切指针后落盘至 `data/bm25/index.json` → ④ PG 置为 `READY`。
 - **反向删除**：先置 PG 为 `DELETING`（检索立即过滤）→ 删 Chroma 中 `where={"doc_id": ...}` → 删 PG 行触发级联 → 原子重建 BM25。
 - **启动自愈对账**：启动时比对 PG 中 `READY` 文档的 `ev_id` 集合与 Chroma/BM25；BM25 不一致则从 PG 重建，Chroma 缺块则幂等补写。
 - **解析护栏**：格式白名单 `.md` / `.txt`（UTF-8 直读）、文本型 `.pdf`（`pypdf`，零新增解析库），暂不实现 `.docx` 与扫描件 OCR；单文件 ≤ 20 MB；上传字节流直接解析（失败则删除重传）；`sha256` 查重返回 `409`；PDF 平均每页有效字符 < 50 字拒收并返回 `UNSUPPORTED_SCANNED_PDF`。
 - **共享 GPU 锁与模型缓存（设计裁定）**：RTX 4060 单卡下，入库 BGE 编码（`batch_size=16` 防长阻塞）与在线查询 Embedding / Cross-Encoder 推理共用全局 `gpu_semaphore = asyncio.Semaphore(1)`；`BAAI/bge-reranker-base` 首次运行从 HF/镜像缓存至 `data/models_cache/`。
 
 
-## 五、PostgreSQL 数据库设计（7 张核心表）
+## 五、PostgreSQL 数据库设计（9 张核心表，V2）
 
-> 6 张业务实体表（论文第 3 章 E-R 图对象）+ 1 张 `llm_cache` 辅助缓存表；离线评测结果直接落本地 `data/eval_outputs/*.json` 与图表，不耦合业务库。
+> 8 张业务实体表（论文第 3 章 E-R 图对象）+ 1 张 `llm_cache` 辅助缓存表；离线评测结果直接落本地 `data/eval_outputs/*.json` 与图表，不耦合业务库。本地库三存储同步重构统一使用 `scripts/reset_local_stores.py`（同步清理 PG、`data/chroma` 与 `data/bm25/index.json`）。
 
 | 表名 | 主键 / 外键 | 关键字段与职责 |
 | :--- | :--- | :--- |
-| `documents` | `doc_id` (UUID PK) | `doc_seq` (BIGSERIAL 永不复用), `filename`, `file_type`, `sha256` (UNIQUE), `doc_version`, `effective_date`, `status`, `index_stage`, `index_progress`, `error_message`, `char_count`, `created_at` |
+| `projects` | `project_id` (UUID PK) | `name` (UNIQUE), `description`, `created_at`（文档库项目分类，删除时文档/会话 `SET NULL` 归回未分类） |
+| `documents` | `doc_id` (UUID PK), `project_id` (FK SET NULL) | `doc_seq` (BIGSERIAL 永不复用), `filename`, `file_type`, `sha256` (UNIQUE), `doc_version`, `effective_date`, `status`, `index_stage`, `index_progress`, `error_message`, `char_count`, `created_at` |
 | `parent_chunks` | `parent_id` (PK), `doc_id` (FK CASCADE) | 二级父块（章节/页，~600–800 字）：`section_title`, `page_no`, `chunk_order`, `content`, `char_start`, `char_end` |
 | `evidence_chunks` | `ev_id` (PK), `parent_id`/`doc_id` (FK CASCADE) | 三级句组证据（~180–250 字，归一化原文唯一真相源）：`rel_start`, `rel_end`（直接对应 `parent.content[rel_start:rel_end]`）, `content` |
-| `verification_runs` | `run_id` (UUID PK) | `user_input`, `routed_intent`, `status` (`RUNNING`/`COMPLETED`/`FAILED`/`CANCELLED`), `error_message`, `selected_doc_ids` (JSONB), `pipeline_mode`, `model_config_json`, `skipped_sentences_json`, `final_answer` (含 `[[cite:n]]`), `citations_snapshot_json`, `overall_verdict` (`SUPPORTED`/`REFUTED`/`CONFLICTING`/`INSUFFICIENT`/`PARTIALLY_SUPPORTED`/`CHITCHAT`), `audit_passed`, `revision_count`, `total_latency_ms`, `total_tokens`, `estimated_cost_cny`, `created_at` |
+| `conversation_sessions` | `session_id` (UUID PK), `project_id` (FK SET NULL) | `title`, `created_at`, `updated_at`（多轮会话主表，按 `turn_index` 串联多轮 `verification_runs`） |
+| `verification_runs` | `run_id` (UUID PK), `session_id` (FK CASCADE) | `turn_index`, `project_id`, `user_input`, `routed_intent`, `status` (`RUNNING`/`COMPLETED`/`FAILED`/`CANCELLED`), `error_message`, `selected_doc_ids` (JSONB), `pipeline_mode`, `model_config_json`, `skipped_sentences_json`, `final_answer` (含 `[[cite:n]]`), `suggested_questions_json`, `citations_snapshot_json`, `overall_verdict`, `audit_passed`, `revision_count`, `total_latency_ms`, `total_tokens`, `estimated_cost_cny`, `created_at` |
 | `claim_verdicts` | `item_id` (PK), `run_id` (FK CASCADE) | `seq_no`, `item_text`, `item_type`, `verdict`, `conflict_type`, `conflict_point`, `doc_stances_json` (含摘录快照), `rationale` |
 | `execution_traces` | `trace_id` (PK), `run_id` (FK CASCADE) | `step_index`, `node_name`, `sub_item_id`, `round_no`, `started_offset_ms`, `duration_ms`, `rerank_top_score`, `rewritten_query`, `top_candidates_json` (含 `filtered_reason`), `payload_json`, `prompt_tokens`, `completion_tokens` |
 | `llm_cache` | `cache_key` (SHA256 PK) | `model_id`, `prompt_version`, `schema_hash`, `temperature`, `response_json`, `prompt_tokens`, `completion_tokens`, `created_at` |
@@ -81,11 +83,11 @@ evidence_verification_agent/
   3. 对外引用标记 `[[cite:n]]`：后端出口按正文首次出现顺序重排并附 `citations[]` 快照，前端不接触 `[E1]` 或底层映射。
 
 ### 6.2 六环节执行契约（节点内 `asyncio.gather` 并发，状态字典仅传轻量 ID 与摘要）
-1. **意图门控（Intent Router）**：规则快路径 + LLM 结构化三分类（`CHITCHAT` / `QUESTION_VERIFY` / `CLAIM_VERIFY`）；闲聊零检索直出。
-2. **结构化拆解（Decomposer）**：提问拆 2–5 个平级自包含子问题；文稿吸收 Claimify/VERISCORE，在单次 JSON 中完成筛选（记录 `skipped_sentences`）+ 消歧 + 原子拆解。所有子项统一经 `asyncio.gather` 全并发执行，依赖型复杂句靠拆解时去语境化与 2 轮 CRAG 补检覆盖。
+1. **意图门控（Intent Router）**：规则快路径 + LLM 结构化三分类（`CHITCHAT` / `QUESTION_VERIFY` / `CLAIM_VERIFY`）；闲聊零检索直出。多轮追问时仅向门控与拆解注入最近 ≤ 3 轮结构化已核查命题（首轮不注入）；`available_doc_count == 0` 时直接短路 `INSUFFICIENT`（0 LLM 调用）。
+2. **结构化拆解（Decomposer）**：提问拆 2–5 个平级自包含子问题并完成指代消解；文稿吸收 Claimify/VERISCORE，在单次 JSON 中完成筛选（记录 `skipped_sentences`）+ 消歧 + 原子拆解。所有子项统一经 `asyncio.gather` 全并发执行。
 3. **分路混合检索 + 补检（Retriever + CRAG Gate）**：BGE(15) + BM25/`jieba`(15) → RRF → `bge-reranker-base`（`sigmoid` 归一到 `(0,1)`）取 Top-5；**单文档配额上限 ≤ 3** 防霸榜掩盖冲突。三区阈值在独立于 80 条基准外的 **10–15 条开发集** 标定。**三区分支（设计裁定）**：`top1 >= HIGH_CONF` 直接放行；`LOW_CONF <= top1 < HIGH_CONF`（灰区）查 Top-3 核心实体覆盖率，达标放行否则改写补检；`top1 < LOW_CONF` 触发第 2 轮改写补检。第 2 轮与首轮按 `ev_id` 去重合并重排，若仍 `< LOW_CONF` 则直接短路判 `INSUFFICIENT`。
 4. **跨文档冲突核查（Cross-Doc Verifier）**：按 `doc_id` 分组、遵循 CoVe 隔离原则（不注入任何草稿）；输出四分类（`SUPPORTED` / `REFUTED` / `CONFLICTING` / `INSUFFICIENT`）、`conflict_type`（`temporal_version` / `numeric_scope` / `factual_opposite`）与 `conflict_point`。未限定版本且两版数值不同时必须判 `CONFLICTING (temporal_version)`。
-5. **整合与双层确认（Synthesizer + Audit Gate）**：**结构化契约（设计裁定）**：Synthesizer 输出 `{answer_markdown, referenced_quotes: [{alias, quoted_span}]}`（草稿不流式外露）。① 程序硬校验检查 `alias`（`[E\d+]`）合法性与 `quoted_span` 经去空白/全半角归一化后的原文子串匹配（或重合度 ≥ 0.85）；② 隔离 LLM 复核忠实度与冲突遗漏。失败触发 ≤ 1 次定向修订；仍未通过则保留占位、置 `hard_audit_passed=false` 与 `audit_passed=false` 供前端红虚框警示；合法项由 PG 原文回填 `excerpt` 并转为 `[[cite:n]]`。
+5. **整合与双层确认（Synthesizer + Audit Gate）**：**结构化契约（设计裁定）**：Synthesizer 输出 `{answer_markdown, referenced_quotes: [{alias, quoted_span}], suggested_questions}`（`full` 模式产出 ≤ 3 条追问建议；消融/离线模式返 `[]`；草稿不流式外露）。① 程序硬校验检查 `alias`（`[E\d+]`）合法性与 `quoted_span` 原文子串匹配（或重合度 ≥ 0.85）；② 隔离 LLM 复核忠实度与冲突遗漏。失败触发 ≤ 1 次定向修订；合法项由 PG 原文回填 `excerpt` 并转为 `[[cite:n]]`。
 6. **轨迹落库与交付**：汇总指标与轨迹（含 `started_offset_ms`、`top_candidates_json` 与 `filtered_reason`），通过 `try...finally` 保证异常/取消时已执行步骤依然落盘。
 
 ### 6.3 结论聚合规则与模式语义（设计裁定）

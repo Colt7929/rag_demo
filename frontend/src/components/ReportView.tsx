@@ -68,12 +68,18 @@ interface CiteCtxValue {
 const CiteCtx = React.createContext<CiteCtxValue | null>(null);
 
 function makeMdTag<K extends "p" | "li" | "td" | "th" | "blockquote" | "strong" | "em" | "h1" | "h2" | "h3" | "h4">(Tag: K) {
-  const Comp = ({ children }: { children?: React.ReactNode }) => {
+  const Comp = ({
+    children,
+    style,
+  }: {
+    children?: React.ReactNode;
+    style?: React.CSSProperties;
+  }) => {
     const ctx = React.useContext(CiteCtx);
     const content = ctx
       ? transformChildren(children, ctx.citeMap, ctx.activeCiteIndex, ctx.onOpenCite)
       : children;
-    return React.createElement(Tag, null, content);
+    return React.createElement(Tag, style ? { style } : null, content);
   };
   Comp.displayName = `Md_${Tag}`;
   return Comp;
@@ -91,9 +97,14 @@ const MD_COMPONENTS = {
   h2: makeMdTag("h2"),
   h3: makeMdTag("h3"),
   h4: makeMdTag("h4"),
+  table: ({ children }: { children?: React.ReactNode }) => (
+    <div className="ev-table-wrap">
+      <table>{children}</table>
+    </div>
+  ),
 };
 
-const AnswerMarkdown = React.memo(function AnswerMarkdown({
+export const AnswerMarkdown = React.memo(function AnswerMarkdown({
   content,
   citations,
   activeCiteIndex,
@@ -117,7 +128,7 @@ const AnswerMarkdown = React.memo(function AnswerMarkdown({
 
   return (
     <CiteCtx.Provider value={ctxVal}>
-      <div className="space-y-3 text-[16px] leading-[28px] text-[var(--color-text)] [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_h2]:mt-4 [&_h2]:text-[17px] [&_h2]:font-semibold [&_h3]:mt-3 [&_h3]:font-semibold [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--color-border)] [&_th]:bg-[var(--color-subtle)] [&_th]:px-2 [&_th]:py-1 [&_td]:border [&_td]:border-[var(--color-border)] [&_td]:px-2 [&_td]:py-1">
+      <div className="ev-markdown">
         <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
           {content}
         </ReactMarkdown>

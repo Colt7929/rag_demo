@@ -18,6 +18,22 @@ function stanceTone(stance: DocStanceItem["stance"]) {
   return "text-[#475569] bg-[#f1f5f9] border-[#cbd5e1]";
 }
 
+function formatStanceOption(s: DocStanceItem): string {
+  const loc = s.page_no
+    ? `第${s.page_no}页`
+    : s.ev_id
+      ? s.ev_id.slice(-6)
+      : null;
+  return [
+    s.doc_name,
+    s.doc_version || null,
+    loc,
+    s.cite_index != null ? `[${s.cite_index}]` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export function ConflictCard({
   verdict,
   conflictType,
@@ -82,7 +98,7 @@ export function ConflictCard({
               >
                 {stances.map((s, i) => (
                   <option key={`${s.doc_id}-${s.ev_id}-a`} value={i}>
-                    {s.doc_name}{s.doc_version ? ` (${s.doc_version})` : ""}
+                    {formatStanceOption(s)}
                   </option>
                 ))}
               </select>
@@ -97,7 +113,7 @@ export function ConflictCard({
               >
                 {stances.map((s, i) => (
                   <option key={`${s.doc_id}-${s.ev_id}-b`} value={i}>
-                    {s.doc_name}{s.doc_version ? ` (${s.doc_version})` : ""}
+                    {formatStanceOption(s)}
                   </option>
                 ))}
               </select>

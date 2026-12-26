@@ -44,14 +44,16 @@ def aggregate_overall_verdict(verdicts: list[str]) -> str:
 
 
 def normalize_for_match(text: str) -> str:
-    """NFKC full/half-width normalize and strip all whitespace."""
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).lower()
+    """NFKC normalize, unify Unicode dashes, and strip all whitespace."""
+    norm = unicodedata.normalize("NFKC", text or "")
+    norm = norm.translate({ord("–"): "-", ord("—"): "-", ord("−"): "-", ord("－"): "-"})
+    return re.sub(r"\s+", "", norm).lower()
 
 
-def quote_overlap_score(quoted_span: str, source_text: str) -> float:
-    """Return 1.0 for normalized substring match, else best contiguous window ratio."""
-    q = normalize_for_match(quoted_span)
-    s = normalize_for_match(source_text)
+_ELLIPSIS_SPLIT_RE = re.compile(r"\.{3,}|…+")
+
+
+def _match_single_span(q: str, s: str) -> float:
     if not q or not s:
         return 0.0
     if q in s:
@@ -60,7 +62,6 @@ def quote_overlap_score(quoted_span: str, source_text: str) -> float:
     if len(s) <= q_len:
         return difflib.SequenceMatcher(None, q, s).ratio()
     best = 0.0
-    # Slide window of length q_len across source to reject scattered-char false positives.
     limit = len(s) - q_len + 1
     for i in range(limit):
         window = s[i : i + q_len]
@@ -70,6 +71,28 @@ def quote_overlap_score(quoted_span: str, source_text: str) -> float:
             if best >= 0.999:
                 break
     return best
+
+
+def quote_overlap_score(quoted_span: str, source_text: str) -> float:
+    """Return 1.0 for normalized substring match, ordered ellipsis check, else window ratio."""
+    s = normalize_for_match(source_text)
+    if not s:
+        return 0.0
+    if _ELLIPSIS_SPLIT_RE.search(quoted_span or ""):
+        parts = [normalize_for_match(p) for p in _ELLIPSIS_SPLIT_RE.split(quoted_span or "")]
+        parts = [p for p in parts if len(p) >= 4]
+        if len(parts) >= 2:
+            cursor = 0
+            scores: list[float] = []
+            for p in parts:
+                idx = s.find(p, cursor)
+                if idx != -1:
+                    scores.append(1.0)
+                    cursor = idx + len(p)
+                else:
+                    scores.append(_match_single_span(p, s[cursor:]))
+            return min(scores)
+    return _match_single_span(normalize_for_match(quoted_span), s)
 
 
 def _numbers_consistent(quoted_span: str, source_text: str) -> bool:
@@ -187,3 +210,124 @@ def canonicalize_citations(
 
     final_answer = _ALIAS_REF_RE.sub(_replace, answer_markdown or "")
     return final_answer, citations, ev_to_cite
+
+
+VERDICT_ZH_LABELS: dict[str, str] = {
+    "SUPPORTED": "证据支持",
+    "REFUTED": "证据反驳",
+    "CONFLICTING": "多文档冲突",
+    "INSUFFICIENT": "文档未提及",
+}
+CONFLICT_TYPE_ZH_LABELS: dict[str, str] = {
+    "temporal_version": "版本时效差异",
+    "numeric_scope": "数值/口径差异",
+    "factual_opposite": "事实相反",
+}
+CHITCHAT_SUGGESTIONS: tuple[str, ...] = (
+    "对比当前知识库中不同版本文档的核心规定差异",
+    "总结当前知识库文档中最关键的数值与期限要求",
+    "核查一段声明是否与知识库原文完全一致",
+)
+EMPTY_SCOPE_SUGGESTIONS: tuple[str, ...] = (
+    "切换到「全部文档」范围重新核查该问题",
+    "查看当前项目下已就绪的文档列表",
+    "上传文本型 PDF/Markdown 文档到当前项目后重试",
+)
+_REVISED_PREFIX_RE = re.compile(r"^#*\s*核查结论（定向修订）[：:]\s*")
+
+
+def _turn_field(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def build_conversation_history(
+    turns: list[Any],
+    *,
+    max_turns: int = 3,
+    max_input_chars: int = 150,
+    max_total_chars: int = 800,
+) -> Optional[str]:
+    """Summarize last <=3 completed non-CHITCHAT turns as structured verified claims."""
+    eligible = [
+        t
+        for t in (turns or [])
+        if _turn_field(t, "status") == "COMPLETED"
+        and _turn_field(t, "routed_intent") != "CHITCHAT"
+    ]
+    if max_turns <= 0 or max_total_chars <= 0:
+        return None
+    recent = eligible[-max_turns:]
+    if not recent:
+        return None
+    blocks: list[str] = []
+    for idx, t in enumerate(recent, start=1):
+        t_idx = _turn_field(t, "turn_index") or idx
+        q = re.sub(r"\s+", " ", str(_turn_field(t, "user_input", "") or "")).strip()
+        q = q[:max_input_chars]
+        lines = [f"第{t_idx}轮提问：{q}"]
+        for v in _turn_field(t, "verdicts") or []:
+            v_text = re.sub(r"\s+", " ", str(_turn_field(v, "item_text", "") or "")).strip()
+            v_code = str(_turn_field(v, "verdict", "") or "")
+            v_label = VERDICT_ZH_LABELS.get(v_code, "文档未提及")
+            if v_text:
+                lines.append(f"- {v_text}（{v_label}）")
+        blocks.append("\n".join(lines))
+    kept: list[str] = []
+    used = 0
+    for blk in reversed(blocks):
+        sep = 2 if kept else 0
+        if used + sep + len(blk) <= max_total_chars:
+            kept.append(blk)
+            used += sep + len(blk)
+        else:
+            break
+    if kept:
+        kept.reverse()
+        return "\n\n".join(kept).strip() or None
+    newest = blocks[-1]
+    if max_total_chars == 1:
+        return "…"
+    return newest[: max_total_chars - 1].rstrip() + "…"
+
+
+def format_verdicts_for_prompt(verdicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip internal item_id and English enums before synthesizer/auditor rendering."""
+    out: list[dict[str, Any]] = []
+    for idx, v in enumerate(verdicts or [], start=1):
+        v_code = str(v.get("verdict", "") or "")
+        ct_code = str(v.get("conflict_type") or "")
+        out.append(
+            {
+                "label": f"子项 {idx}",
+                "item_text": str(v.get("item_text", "") or ""),
+                "verdict_label": VERDICT_ZH_LABELS.get(v_code, "文档未提及"),
+                "conflict_type_label": CONFLICT_TYPE_ZH_LABELS.get(ct_code, ""),
+                "conflict_point": str(v.get("conflict_point") or ""),
+                "rationale": str(v.get("rationale") or ""),
+            }
+        )
+    return out
+
+
+def sanitize_answer_markdown(text: str) -> str:
+    """Strip only the fixed revised-report leading header prefix."""
+    if not text:
+        return ""
+    return _REVISED_PREFIX_RE.sub("", text.lstrip(), count=1).strip()
+
+
+def sanitize_suggested_questions(raw: list[str], *, max_items: int = 3) -> list[str]:
+    """Trim, drop blanks, deduplicate preserving order, and cap to max_items."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw or []:
+        cleaned = re.sub(r"\s+", " ", str(item or "")).strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= max_items:
+            break
+    return out

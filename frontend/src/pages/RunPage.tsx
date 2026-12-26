@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router-dom";
-import { AlertTriangle, ChevronDown, ChevronUp, Cpu, Square } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronUp, Square } from "lucide-react";
 import type { CitationSnapshot, DocStanceItem } from "@/api/types";
 import { InspectorPanel } from "@/components/InspectorPanel";
 import { ReportView } from "@/components/ReportView";
@@ -10,7 +10,7 @@ import { UnitList } from "@/components/UnitList";
 import { Button } from "@/components/ui/button";
 import { VerdictBadge } from "@/components/ui/VerdictBadge";
 import { formatDuration } from "@/lib/format";
-import { PIPELINE_MODE_LABEL } from "@/lib/verdict";
+import { getIntentLabel, PIPELINE_MODE_LABEL } from "@/lib/verdict";
 import { useUiStore } from "@/stores/uiStore";
 import { useVerifyStore } from "@/stores/verifyStore";
 
@@ -26,8 +26,7 @@ export function RunPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const store = useVerifyStore();
-  const { inspectorTarget, openCitation, openTraceTab, closeInspector, setModelModalOpen } =
-    useUiStore();
+  const { inspectorTarget, openCitation, openTraceTab, closeInspector } = useUiStore();
   const [expandPrompt, setExpandPrompt] = React.useState(false);
   const [elapsedMs, setElapsedMs] = React.useState(0);
 
@@ -41,21 +40,28 @@ export function RunPage() {
       }
       void cur.loadRun(id).then(() => {
         const after = useVerifyStore.getState();
+        if (after.runId === id && after.sessionId) {
+          navigate(`/sessions/${after.sessionId}#turn-${id}`, { replace: true });
+          return;
+        }
         if (after.runId === id && after.status === "RUNNING" && !after.sseConnected) {
           after.resumePolling(id);
         }
       });
+    } else if (cur.sessionId) {
+      navigate(`/sessions/${cur.sessionId}#turn-${id}`, { replace: true });
     } else if (cur.status === "RUNNING" && !cur.sseConnected && !cur.pollingActive) {
       cur.resumePolling(id);
     }
     return () => {
       useVerifyStore.getState().stopPolling();
     };
-  }, [id, closeInspector]);
+  }, [id, closeInspector, navigate]);
 
   React.useEffect(() => {
     if (store.status === "COMPLETED" || store.status === "CANCELLED" || store.status === "FAILED") {
       void qc.invalidateQueries({ queryKey: ["runs"] });
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
     }
   }, [store.status, qc]);
 
@@ -71,6 +77,7 @@ export function RunPage() {
   const handleOpenCite = React.useCallback(
     (c: CitationSnapshot) => {
       openCitation({
+        runId: id ?? null,
         docId: c.doc_id,
         evId: c.ev_id,
         citeIndex: c.cite_index,
@@ -78,12 +85,13 @@ export function RunPage() {
         docDeleted: c.doc_deleted,
       });
     },
-    [openCitation],
+    [id, openCitation],
   );
 
   const handleInspectStance = React.useCallback(
     (s: DocStanceItem) => {
       openCitation({
+        runId: id ?? null,
         docId: s.doc_id,
         evId: s.ev_id,
         citeIndex: s.cite_index ?? null,
@@ -103,7 +111,7 @@ export function RunPage() {
         docDeleted: s.doc_deleted,
       });
     },
-    [openCitation],
+    [id, openCitation],
   );
 
   const isRunning = store.status === "RUNNING" || store.status === "STARTING";
@@ -119,34 +127,27 @@ export function RunPage() {
               {id?.slice(0, 8)}
             </span>
             {store.routedIntent && (
-              <span className="rounded bg-[var(--color-subtle)] px-1.5 py-0.5 font-medium">
-                {store.routedIntent}
+              <span className="whitespace-nowrap rounded bg-[var(--color-subtle)] px-1.5 py-0.5 font-medium">
+                {getIntentLabel(store.routedIntent)}
               </span>
             )}
             <span className="tabular-nums">
               范围：{store.selectedDocIds ? `${store.selectedDocIds.length} 份` : "全部"}
             </span>
             <span>
-              模型：{store.modelPreset === "balanced" ? "balanced" : store.singleModelId || "single"}
+              模型：{store.modelPreset === "single" ? store.singleModelId || "single" : store.modelPreset}
             </span>
             <span className="font-mono tabular-nums text-[var(--color-text-muted)]">
               {isRunning ? formatDuration(elapsedMs) : formatDuration(store.totalLatencyMs)}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setModelModalOpen(true)}
-              className="btn-press inline-flex h-7 items-center gap-1 rounded-[6px] border border-[var(--color-border)] px-2 text-[12px] text-[var(--color-text-secondary)] hover:text-[var(--color-text)] cursor-pointer"
-            >
-              <Cpu className="h-3.5 w-3.5" /> 模型详情
-            </button>
-            {isRunning && (
+          {isRunning && (
+            <div className="flex items-center gap-2 shrink-0">
               <Button variant="danger" size="sm" onClick={() => void store.cancelRun()}>
                 <Square className="h-3 w-3" /> 取消
               </Button>
-            )}
-          </div>
+            </div>
+          )}
         </header>
 
         {nonFull && (
@@ -228,7 +229,7 @@ export function RunPage() {
                 activeCiteIndex={inspectorTarget?.citeIndex ?? null}
                 onOpenCite={handleOpenCite}
                 onInspectStance={handleInspectStance}
-                onOpenTrace={openTraceTab}
+                onOpenTrace={() => openTraceTab(id ?? null)}
               />
             )}
 
@@ -238,6 +239,48 @@ export function RunPage() {
                   任务已取消，已完成的核查步骤已保留在下方。
                 </div>
                 <UnitList units={store.units} skippedSentences={store.skippedSentences} />
+              </div>
+            )}
+
+            {store.status === "TIMED_OUT" && (
+              <div className="space-y-4">
+                <div className="rounded-[10px] border border-[#fcd34d] bg-[#fffbeb] p-4 text-[13px] text-[#92400e] space-y-2">
+                  <p className="font-semibold">核查超时</p>
+                  <p>{store.errorMessage || "本轮核查超出总预算，已完成步骤已保留在下方。"}</p>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {store.userInput && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() =>
+                          void store.startRun(
+                            store.lastRequest ?? {
+                              user_input: store.userInput,
+                              selected_doc_ids: store.selectedDocIds,
+                              model_preset: store.modelPreset,
+                              single_model_id: store.singleModelId,
+                              pipeline_mode: store.pipelineMode,
+                              use_cache: true,
+                            },
+                            (newId, sid) => {
+                              void qc.invalidateQueries({ queryKey: ["runs"] });
+                              void qc.invalidateQueries({ queryKey: ["sessions"] });
+                              navigate(sid ? `/sessions/${sid}` : `/runs/${newId}`);
+                            },
+                          )
+                        }
+                      >
+                        重试
+                      </Button>
+                    )}
+                    <Button variant="secondary" size="sm" onClick={() => navigate("/verify")}>
+                      返回新建核查 / 切换模型
+                    </Button>
+                  </div>
+                </div>
+                {store.units.length > 0 && (
+                  <UnitList units={store.units} skippedSentences={store.skippedSentences} />
+                )}
               </div>
             )}
 
@@ -252,9 +295,10 @@ export function RunPage() {
                         variant="primary"
                         size="sm"
                         onClick={() =>
-                          void store.startRun(store.lastRequest!, (newId) => {
+                          void store.startRun(store.lastRequest!, (newId, sid) => {
                             void qc.invalidateQueries({ queryKey: ["runs"] });
-                            navigate(`/runs/${newId}`);
+                            void qc.invalidateQueries({ queryKey: ["sessions"] });
+                            navigate(sid ? `/sessions/${sid}` : `/runs/${newId}`);
                           })
                         }
                       >
@@ -275,7 +319,7 @@ export function RunPage() {
         </div>
       </div>
 
-      <InspectorPanel citations={store.citations} traces={store.traces} />
+      <InspectorPanel runId={id ?? null} citations={store.citations} traces={store.traces} />
     </div>
   );
 }
