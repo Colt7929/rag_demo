@@ -11,6 +11,7 @@
 1. [design-01-architecture-and-backend.md](file:///f:/毕设/evidence_verification_agent/docs/design-01-architecture-and-backend.md) — 范围、选型对比、PG-1 存储与 9 张表（V2）、六环节状态机、多轮指代消解与追问建议、提示词与多模型网关、评测方案
 2. [design-02-api-and-sse-contract.md](file:///f:/毕设/evidence_verification_agent/docs/design-02-api-and-sse-contract.md) — 项目/文档/会话/核查 REST 接口、POST SSE 实时事件流、错误码与 OpenAPI 类型生成契约
 3. [design-03-frontend-spec.md](file:///f:/毕设/evidence_verification_agent/docs/design-03-frontend-spec.md) — F1 技术栈、设计令牌、单一响应式侧栏、Antigravity 多轮对话工作台、项目化文档库、动效与无障碍
+4. [milestones/00-v2-milestone-index.md](file:///f:/毕设/evidence_verification_agent/docs/milestones/00-v2-milestone-index.md) — V2 阶段性总结（含功能与热修台账、网关/超时改动明细、实测校准表及已核验论文出处）
 
 ## 论文章节与模块映射
 
