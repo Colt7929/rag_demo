@@ -7,6 +7,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import numpy as np
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.core.retrieval.store import TriStore, get_gpu_semaphore, tokenize_zh
@@ -132,8 +133,14 @@ class HybridRetriever:
         q_tokens = tokenize_zh(query)
         if not q_tokens:
             return []
-        k = min(len(snap.ev_ids), max(top_n * 3, top_n))
-        doc_idxs, scores = snap.retriever.retrieve([q_tokens], k=k, show_progress=False)
+        # Exclude out-of-scope documents before top-k. They may occupy every global hit.
+        mask = np.fromiter((d in allowed_set for d in snap.doc_ids), dtype=np.float32)
+        k = min(top_n, int(mask.sum()))
+        if not k:
+            return []
+        doc_idxs, scores = snap.retriever.retrieve(
+            [q_tokens], k=k, weight_mask=mask, show_progress=False
+        )
         out: list[str] = []
         for idx, score in zip(doc_idxs[0], scores[0]):
             if float(score) <= 0.0:
@@ -150,7 +157,11 @@ class HybridRetriever:
         if not cands:
             return []
         reranker = self._store.get_reranker()
-        pairs = [[query, c.content] for c in cands]
+        # Keep headings out of the verbatim source used for quoted spans and offsets.
+        pairs = [
+            [query, f"{c.section_title}\n{c.content}" if c.section_title else c.content]
+            for c in cands
+        ]
         lock = getattr(self._store, "_gpu_thread_lock", None)
         if lock is not None:
             with lock:

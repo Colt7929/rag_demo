@@ -117,6 +117,7 @@ def _split_sections_by_headings(
         return []
     sections: list[ParsedSection] = []
     cur_title: Optional[str] = None
+    headings: list[tuple[int, str]] = []
     cur_paras: list[str] = []
 
     def _emit() -> None:
@@ -130,7 +131,15 @@ def _split_sections_by_headings(
         m_ch = _CHAPTER_RE.match(para)
         if m_md or m_ch:
             _emit()
-            cur_title = (m_md.group(2) if m_md else m_ch.group(1)).strip()[:255]
+            if m_md:
+                level = len(m_md.group(1))
+                while headings and headings[-1][0] >= level:
+                    headings.pop()
+                headings.append((level, m_md.group(2).strip()))
+                cur_title = " > ".join(title for _, title in headings)[:255]
+            else:
+                headings.clear()
+                cur_title = m_ch.group(1).strip()[:255]
         else:
             cur_paras.append(para)
     _emit()

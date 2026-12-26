@@ -70,6 +70,27 @@ def _setup_store(tmp_path: Path, *, chroma_client=None, col_name: str = "test_co
     return engine, sf, store
 
 
+def test_nested_headings_supply_context_without_changing_source() -> None:
+    text = "# 2024版\n## 本科\n学分160。\n## 硕士\n学分42。\n# 附件\n说明。"
+    sections = parse_document(text.encode(), "md").sections
+    assert [(s.section_title, s.text) for s in sections] == [
+        ("2024版 > 本科", "学分160。"), ("2024版 > 硕士", "学分42。"), ("附件", "说明。"),
+    ]
+
+
+def test_bm25_masks_out_of_scope_before_ranking(tmp_path: Path) -> None:
+    engine, _, store = _setup_store(tmp_path, chroma_client=FailingChromaClient())
+    snap = store._build_bm25_snapshot(
+        [str(i) for i in range(6)], ["other"] * 5 + ["allowed"],
+        [["学分"] * 5] * 5 + [["学分", "要求", "本科"]],
+    )
+    with patch.object(store, "get_bm25_snapshot", return_value=snap):
+        retriever = HybridRetriever(store, None)
+        assert retriever._bm25_search_sync("学分", {"allowed"}, 1) == ["5"]
+        assert retriever._bm25_search_sync("学分", {"absent"}, 1) == []
+    engine.dispose()
+
+
 def test_jieba_tokenization_and_sigmoid() -> None:
     toks = tokenize_zh("2024版培养方案总学分为160学分。")
     assert "培养" in toks or "培养方案" in toks
