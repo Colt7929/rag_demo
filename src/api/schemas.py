@@ -98,7 +98,7 @@ class VerifyStreamRequest(BaseModel):
     session_id: Optional[str] = None
     project_id: Optional[str] = None
     selected_doc_ids: Optional[list[str]] = None
-    model_preset: Literal["balanced", "single"] = "balanced"
+    model_preset: str = "balanced"
     single_model_id: Optional[str] = None
     pipeline_mode: Literal["b0_direct", "b1_naive", "b2_hybrid", "b3_decompose", "full"] = "full"
     use_cache: bool = True
@@ -174,6 +174,8 @@ class TraceDetailItem(BaseModel):
     payload: Optional[dict[str, Any]] = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    retry_count: int = 0
 
 
 class RunDetailResponse(BaseModel):
@@ -199,6 +201,7 @@ class RunDetailResponse(BaseModel):
     total_latency_ms: Optional[int] = None
     total_tokens: int = 0
     estimated_cost_cny: float = 0.0
+    billed_cost_cny: float = 0.0
     created_at: datetime
     verdicts: list[VerdictDetailItem] = Field(default_factory=list)
     traces: list[TraceDetailItem] = Field(default_factory=list)
@@ -235,12 +238,22 @@ class ModelInfoItem(BaseModel):
     input_price_per_1m: float
     output_price_per_1m: float
     supports_json_mode: bool
+    reasoning_capable: bool = False
+    default_thinking_level: str = "off"
     description: str = ""
+
+
+class PresetRoleDetail(BaseModel):
+    model: str
+    thinking_level: Optional[str] = None
+    thinking_budget: Optional[int] = None
+    max_output_tokens: Optional[int] = None
 
 
 class ModelsResponse(BaseModel):
     models: list[ModelInfoItem]
     presets: dict[str, dict[str, str]]
+    preset_details: dict[str, dict[str, PresetRoleDetail]] = Field(default_factory=dict)
 
 
 class HealthResponse(BaseModel):

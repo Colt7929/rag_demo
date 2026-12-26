@@ -309,6 +309,20 @@ export function SessionPage() {
                     </div>
                   )}
 
+                  {turn.status === "TIMED_OUT" && (
+                    <div className="rounded-[10px] border border-[#fcd34d] bg-[#fffbeb] p-3.5 text-[13px] text-[#92400e] space-y-2">
+                      <p className="font-semibold">核查超时</p>
+                      <p>{turn.errorMessage || "本轮核查超出总预算，已完成步骤已保留在上方折叠区。"}</p>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => handleFollowUp(turn.userInput)}
+                      >
+                        重试本轮
+                      </Button>
+                    </div>
+                  )}
+
                   {turn.status === "FAILED" && (
                     <div className="rounded-[10px] border border-[#fecdd3] bg-[#fff1f2] p-3.5 text-[13px] text-[#be123c] space-y-2">
                       <p className="font-semibold">核查失败：{turn.errorCode || "ERROR"}</p>

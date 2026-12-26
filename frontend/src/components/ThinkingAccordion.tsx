@@ -70,6 +70,12 @@ function buildSummaryChip(p: {
     if (p.unitCount > 0) parts.push(`${p.unitCount} 项已处理`);
     return parts.length > 0 ? `已中止核查（${parts.join(" · ")}）` : "已中止核查";
   }
+  if (p.status === "TIMED_OUT") {
+    const parts: string[] = [];
+    if (p.totalLatencyMs != null) parts.push(formatDuration(p.totalLatencyMs));
+    if (p.unitCount > 0) parts.push(`${p.unitCount} 项已处理`);
+    return parts.length > 0 ? `核查超时（${parts.join(" · ")}）` : "核查超时";
+  }
   if (p.status === "FAILED") {
     const dur = p.totalLatencyMs != null ? `（${formatDuration(p.totalLatencyMs)}）` : "";
     return `核查未完成${dur}`;

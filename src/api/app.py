@@ -30,6 +30,7 @@ from src.api.schemas import (
     HealthResponse,
     ModelInfoItem,
     ModelsResponse,
+    PresetRoleDetail,
     ProjectCreateRequest,
     ProjectItem,
     ProjectUpdateRequest,
@@ -41,6 +42,8 @@ from src.api.schemas import (
 )
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway, load_model_catalog
+from src.core.gateway.types import LLMTimeoutError
+from src.core.orchestrator.graph import RunTimeoutError
 from src.core.orchestrator.helpers import build_conversation_history
 from src.core.orchestrator.schemas import VerificationRequest
 from src.core.orchestrator.service import run_verification_stream
@@ -176,6 +179,7 @@ class AppState:
         self.store = store
         self.retriever = retriever
         self.gateway = gateway
+        self.explicit_run_timeout_s = run_timeout_s
         self.run_timeout_s = run_timeout_s if run_timeout_s is not None else settings.run_timeout_s
         self.active_runs: dict[str, asyncio.Task[Any]] = {}
         self.active_sessions: dict[str, str] = {}
@@ -233,9 +237,17 @@ def create_app(
                     await state.store.reconcile_on_startup()
                 except Exception:
                     pass
+                warm = asyncio.create_task(asyncio.to_thread(state.store.warmup_models_sync))
+                state.bg_tasks.add(warm)
+                warm.add_done_callback(state.bg_tasks.discard)
         yield
-        for task in list(state.active_runs.values()):
+        pending = [t for t in list(state.active_runs.values()) + list(state.bg_tasks) if not t.done()]
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if state.gateway is not None and hasattr(state.gateway, "aclose"):
+            await state.gateway.aclose()
 
     app = FastAPI(title="Evidence Verification Agent API", version="1.0.0", lifespan=lifespan)
     app.state.container = state
@@ -507,6 +519,8 @@ def _build_run_detail_response(
             "rewritten_query": tr.rewritten_query, "top_candidates": tr.top_candidates_json,
             "payload": tr.payload_json, "prompt_tokens": tr.prompt_tokens,
             "completion_tokens": tr.completion_tokens,
+            "reasoning_tokens": int(getattr(tr, "reasoning_tokens", 0) or 0),
+            "retry_count": int(getattr(tr, "retry_count", 0) or 0),
         }
         for tr in traces
     ]
@@ -525,7 +539,9 @@ def _build_run_detail_response(
         audit_passed=run.audit_passed, revision_count=run.revision_count,
         summary_counts=compute_summary_counts(verdicts),
         total_latency_ms=run.total_latency_ms, total_tokens=run.total_tokens,
-        estimated_cost_cny=run.estimated_cost_cny, created_at=run.created_at,
+        estimated_cost_cny=run.estimated_cost_cny,
+        billed_cost_cny=float(getattr(run, "billed_cost_cny", 0.0) or 0.0),
+        created_at=run.created_at,
         verdicts=verdict_items, traces=trace_items,
     )
 
@@ -610,15 +626,22 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
     async def verify_stream(body: VerifyStreamRequest, request: Request):
         state.ensure_initialized()
         assert state.sf is not None and state.gateway is not None and state.retriever is not None
-        if body.model_preset == "single" and body.single_model_id:
-            cat = getattr(state.gateway, "catalog", None)
-            if cat is not None and body.single_model_id not in cat.models:
+        cat = getattr(state.gateway, "catalog", None)
+        if body.model_preset == "single":
+            if body.single_model_id and cat is not None and body.single_model_id not in cat.models:
                 return _json_error(
                     422,
                     "INVALID_MODEL",
                     f"未知模型 ID: {body.single_model_id}",
                     {"single_model_id": body.single_model_id},
                 )
+        elif cat is not None and body.model_preset not in cat.presets:
+            return _json_error(
+                422,
+                "INVALID_MODEL_PRESET",
+                f"未知模型预设: {body.model_preset}",
+                {"model_preset": body.model_preset},
+            )
         run_uuid = uuid.uuid4()
         run_id = str(run_uuid)
         conversation_history: Optional[str] = None
@@ -697,17 +720,15 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                 has_ready_docs=has_ready_docs,
             )
             try:
-                await asyncio.wait_for(
-                    run_verification_stream(
-                        req,
-                        emit_cb=_emit,
-                        gateway=state.gateway,
-                        retriever=state.retriever,
-                        session_factory=state.sf,
-                    ),
-                    timeout=state.run_timeout_s,
+                await run_verification_stream(
+                    req,
+                    emit_cb=_emit,
+                    gateway=state.gateway,
+                    retriever=state.retriever,
+                    session_factory=state.sf,
+                    run_timeout_s=state.explicit_run_timeout_s,
                 )
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+            except asyncio.CancelledError:
                 await _emit(
                     "cancelled",
                     {"status": "CANCELLED", "completed_units": completed_count},
@@ -717,10 +738,29 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                     if run is not None and run.status == "RUNNING":
                         run.status = "CANCELLED"
                         session.commit()
+            except RunTimeoutError as exc:
+                await _emit(
+                    "timeout",
+                    {
+                        "status": "TIMED_OUT",
+                        "completed_units": completed_count,
+                        "message": str(exc) or "核查任务超出总预算。",
+                        "retryable": True,
+                    },
+                )
+            except LLMTimeoutError as exc:
+                await _emit(
+                    "error",
+                    {"error_code": "LLM_TIMEOUT", "message": str(exc), "retryable": True},
+                )
             except Exception as exc:
                 await _emit(
                     "error",
-                    {"error_code": "PIPELINE_ERROR", "message": str(exc), "retryable": False},
+                    {
+                        "error_code": "PIPELINE_ERROR",
+                        "message": str(exc) or type(exc).__name__,
+                        "retryable": False,
+                    },
                 )
             finally:
                 state.active_runs.pop(run_id, None)
@@ -748,6 +788,7 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                     "status": "RUNNING",
                 },
             )
+            idle_ticks = 0
             try:
                 while True:
                     if await request.is_disconnected():
@@ -755,7 +796,12 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
                     try:
                         item = await asyncio.wait_for(queue.get(), timeout=1.0)
                     except asyncio.TimeoutError:
+                        idle_ticks += 1
+                        if idle_ticks >= 15:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
                         continue
+                    idle_ticks = 0
                     if item is None:
                         break
                     seq += 1
@@ -873,18 +919,32 @@ def _register_verify_and_run_routes(app: FastAPI, state: AppState, get_db) -> No
 def _register_system_and_static_routes(app: FastAPI, state: AppState) -> None:
     @app.get("/api/models", response_model=ModelsResponse)
     def get_models():
-        cat = load_model_catalog()
+        cat = getattr(state.gateway, "catalog", None) or load_model_catalog()
         items = [
             ModelInfoItem(
                 id=m.id, provider=m.provider, protocol=m.protocol,
                 input_price_per_1m=m.input_price_per_1m,
                 output_price_per_1m=m.output_price_per_1m,
                 supports_json_mode=m.supports_json_mode,
+                reasoning_capable=m.reasoning_capable,
+                default_thinking_level=m.default_thinking_level,
                 description=m.description,
             )
             for m in cat.models.values()
         ]
-        return ModelsResponse(models=items, presets=cat.presets)
+        preset_details = {
+            pname: {
+                role: PresetRoleDetail(
+                    model=rt.model_id,
+                    thinking_level=rt.thinking_level,
+                    thinking_budget=rt.thinking_budget,
+                    max_output_tokens=rt.max_output_tokens,
+                )
+                for role, rt in routes.items()
+            }
+            for pname, routes in cat.preset_routes.items()
+        }
+        return ModelsResponse(models=items, presets=cat.presets, preset_details=preset_details)
 
     @app.get("/api/health", response_model=HealthResponse)
     def get_health():

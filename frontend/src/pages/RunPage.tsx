@@ -135,7 +135,7 @@ export function RunPage() {
               范围：{store.selectedDocIds ? `${store.selectedDocIds.length} 份` : "全部"}
             </span>
             <span>
-              模型：{store.modelPreset === "balanced" ? "balanced" : store.singleModelId || "single"}
+              模型：{store.modelPreset === "single" ? store.singleModelId || "single" : store.modelPreset}
             </span>
             <span className="font-mono tabular-nums text-[var(--color-text-muted)]">
               {isRunning ? formatDuration(elapsedMs) : formatDuration(store.totalLatencyMs)}
@@ -239,6 +239,48 @@ export function RunPage() {
                   任务已取消，已完成的核查步骤已保留在下方。
                 </div>
                 <UnitList units={store.units} skippedSentences={store.skippedSentences} />
+              </div>
+            )}
+
+            {store.status === "TIMED_OUT" && (
+              <div className="space-y-4">
+                <div className="rounded-[10px] border border-[#fcd34d] bg-[#fffbeb] p-4 text-[13px] text-[#92400e] space-y-2">
+                  <p className="font-semibold">核查超时</p>
+                  <p>{store.errorMessage || "本轮核查超出总预算，已完成步骤已保留在下方。"}</p>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {store.userInput && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() =>
+                          void store.startRun(
+                            store.lastRequest ?? {
+                              user_input: store.userInput,
+                              selected_doc_ids: store.selectedDocIds,
+                              model_preset: store.modelPreset,
+                              single_model_id: store.singleModelId,
+                              pipeline_mode: store.pipelineMode,
+                              use_cache: true,
+                            },
+                            (newId, sid) => {
+                              void qc.invalidateQueries({ queryKey: ["runs"] });
+                              void qc.invalidateQueries({ queryKey: ["sessions"] });
+                              navigate(sid ? `/sessions/${sid}` : `/runs/${newId}`);
+                            },
+                          )
+                        }
+                      >
+                        重试
+                      </Button>
+                    )}
+                    <Button variant="secondary" size="sm" onClick={() => navigate("/verify")}>
+                      返回新建核查 / 切换模型
+                    </Button>
+                  </div>
+                </div>
+                {store.units.length > 0 && (
+                  <UnitList units={store.units} skippedSentences={store.skippedSentences} />
+                )}
               </div>
             )}
 

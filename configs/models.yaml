@@ -1,64 +1,173 @@
-# Declarative model catalog (OpenAI-compatible endpoints)
+# 4-layer pi-style model catalog: providers x models x compat x presets
 # Prices are approximate CNY per 1M tokens for thesis cost estimation.
+# Parameters calibrated by live API probes on DashScope & DeepSeek official.
+
+providers:
+  dashscope:
+    protocol: openai_completions
+    base_url_env: DASHSCOPE_BASE_URL
+    api_key_env: DASHSCOPE_API_KEY
+    concurrency: 4
+
+  deepseek:
+    protocol: openai_completions
+    base_url_env: DEEPSEEK_BASE_URL
+    api_key_env: DEEPSEEK_API_KEY
+    concurrency: 4
 
 models:
   - id: qwen-flash
+    api_model_id: qwen-flash
     provider: dashscope
-    protocol: openai_compatible
-    base_url_env: DASHSCOPE_BASE_URL
-    api_key_env: DASHSCOPE_API_KEY
+    context_window: 131072
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: "off"
     input_price_per_1m: 0.15
     output_price_per_1m: 1.50
-    supports_json_mode: true
-    description: 千问经济快模型（门控 / 查询改写，CNY估算）
+    description: 千问经济快模型（门控 / 改写）
+    compat:
+      thinking_format: dashscope_qwen
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
 
   - id: qwen-plus
+    api_model_id: qwen-plus
     provider: dashscope
-    protocol: openai_compatible
-    base_url_env: DASHSCOPE_BASE_URL
-    api_key_env: DASHSCOPE_API_KEY
+    context_window: 131072
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: "off"
     input_price_per_1m: 0.80
     output_price_per_1m: 2.00
-    supports_json_mode: true
-    description: 千问主力模型（核查 / 整合 / 对比）
+    description: 千问主力模型（忠实度复核 / 对比）
+    compat:
+      thinking_format: dashscope_qwen
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
 
   - id: qwen-max
+    api_model_id: qwen-max
     provider: dashscope
-    protocol: openai_compatible
-    base_url_env: DASHSCOPE_BASE_URL
-    api_key_env: DASHSCOPE_API_KEY
+    context_window: 32768
+    max_output_tokens: 4096
+    reasoning_capable: false
+    default_thinking_level: "off"
     input_price_per_1m: 2.40
     output_price_per_1m: 9.60
-    supports_json_mode: true
     description: 千问高阶模型（独立裁判 / 复杂复核）
-
-  - id: deepseek-flash
-    provider: deepseek
-    protocol: openai_compatible
-    base_url_env: DEEPSEEK_BASE_URL
-    api_key_env: DEEPSEEK_API_KEY
-    # Off-peak cache-miss CNY rate (peak: 2.00 / 8.00)
-    input_price_per_1m: 1.00
-    output_price_per_1m: 4.00
-    supports_json_mode: true
-    description: DeepSeek 官方快模型（主力核查/整合，闲时价估算）
+    compat:
+      thinking_format: none
+      supports_json_mode: true
+      supports_usage_in_streaming: true
 
   - id: glm-5.2
+    api_model_id: glm-5.2
     provider: dashscope
-    protocol: openai_compatible
-    base_url_env: DASHSCOPE_BASE_URL
-    api_key_env: DASHSCOPE_API_KEY
+    context_window: 131072
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: "off"
     input_price_per_1m: 8.00
     output_price_per_1m: 28.00
-    supports_json_mode: true
-    description: 智谱 GLM-5.2（DashScope 代理）
+    description: 智谱 GLM-5.2（DashScope，默认关思考可控档）
+    compat:
+      thinking_format: dashscope_glm
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
+
+  - id: kimi-k2.5
+    api_model_id: kimi-k2.5
+    provider: dashscope
+    context_window: 131072
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: "off"
+    input_price_per_1m: 4.00
+    output_price_per_1m: 16.00
+    description: 月之暗面 Kimi-K2.5（DashScope）
+    compat:
+      thinking_format: dashscope_qwen
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
+
+  - id: MiniMax-M2.5
+    api_model_id: MiniMax-M2.5
+    provider: dashscope
+    context_window: 131072
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: low
+    default_thinking_budget: 256
+    input_price_per_1m: 2.10
+    output_price_per_1m: 8.40
+    description: MiniMax-M2.5（DashScope，始终开启思考，低预算默认）
+    compat:
+      thinking_format: dashscope_always_on
+      min_thinking_level: low
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
+
+  - id: deepseek-flash
+    api_model_id: deepseek-flash
+    provider: deepseek
+    context_window: 65536
+    max_output_tokens: 8192
+    reasoning_capable: true
+    default_thinking_level: "off"
+    input_price_per_1m: 1.00
+    output_price_per_1m: 4.00
+    description: DeepSeek 官方快模型（默认关思考可控档，闲时价估算）
+    compat:
+      thinking_format: deepseek
+      max_thinking_level: high
+      supports_json_mode: true
+      supports_usage_in_streaming: true
+
+  - id: deepseek-chat
+    api_model_id: deepseek-chat
+    provider: deepseek
+    context_window: 65536
+    max_output_tokens: 8192
+    reasoning_capable: false
+    default_thinking_level: "off"
+    input_price_per_1m: 1.00
+    output_price_per_1m: 2.00
+    description: DeepSeek 官方通用对话模型（无思考模式）
+    compat:
+      thinking_format: none
+      supports_json_mode: true
+      supports_usage_in_streaming: true
 
 presets:
   balanced:
-    intent_router: qwen-flash
-    query_rewriter: qwen-flash
-    decomposer: deepseek-flash
-    verifier: deepseek-flash
-    synthesizer: deepseek-flash
-    faithfulness_auditor: qwen-plus
-    ablation_direct: deepseek-flash
+    intent_router: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    query_rewriter: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    decomposer: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 768 }
+    verifier: { model: deepseek-flash, thinking_level: low, thinking_budget: 512, max_output_tokens: 1024 }
+    synthesizer: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 1536 }
+    faithfulness_auditor: { model: qwen-plus, thinking_level: "off", max_output_tokens: 512 }
+    ablation_direct: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 1536 }
+
+  fast:
+    intent_router: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    query_rewriter: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    decomposer: { model: qwen-flash, thinking_level: "off", max_output_tokens: 768 }
+    verifier: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 1024 }
+    synthesizer: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 1536 }
+    faithfulness_auditor: { model: qwen-flash, thinking_level: "off", max_output_tokens: 512 }
+    ablation_direct: { model: deepseek-flash, thinking_level: "off", max_output_tokens: 1536 }
+
+  reasoning_balanced:
+    intent_router: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    query_rewriter: { model: qwen-flash, thinking_level: "off", max_output_tokens: 256 }
+    decomposer: { model: qwen-plus, thinking_level: "off", max_output_tokens: 768 }
+    verifier: { model: glm-5.2, thinking_level: low, thinking_budget: 512, max_output_tokens: 1280 }
+    synthesizer: { model: glm-5.2, thinking_level: "off", max_output_tokens: 1536 }
+    faithfulness_auditor: { model: qwen-plus, thinking_level: "off", max_output_tokens: 512 }
+    ablation_direct: { model: glm-5.2, thinking_level: "off", max_output_tokens: 1536 }

@@ -8,7 +8,14 @@ import type {
   VerifyStreamRequest,
 } from "@/api/types";
 
-export type RunStatus = "IDLE" | "STARTING" | "RUNNING" | "COMPLETED" | "CANCELLED" | "FAILED";
+export type RunStatus =
+  | "IDLE"
+  | "STARTING"
+  | "RUNNING"
+  | "COMPLETED"
+  | "CANCELLED"
+  | "TIMED_OUT"
+  | "FAILED";
 export type AuditStage =
   | null
   | "synthesizing"
@@ -22,7 +29,7 @@ export interface TurnState {
   status: RunStatus;
   userInput: string;
   selectedDocIds: string[] | null;
-  modelPreset: "balanced" | "single";
+  modelPreset: string;
   singleModelId: string | null;
   pipelineMode: VerifyStreamRequest["pipeline_mode"];
   routedIntent: string | null;
@@ -113,7 +120,7 @@ export function mapDetailToTurn(detail: RunDetailResponse): TurnState {
     status: (detail.status as RunStatus) || "COMPLETED",
     userInput: detail.user_input,
     selectedDocIds: detail.selected_doc_ids ?? null,
-    modelPreset: mc.model_preset === "single" ? "single" : "balanced",
+    modelPreset: typeof mc.model_preset === "string" && mc.model_preset ? mc.model_preset : "balanced",
     singleModelId: typeof mc.single_model_id === "string" ? mc.single_model_id : null,
     pipelineMode: (detail.pipeline_mode as VerifyStreamRequest["pipeline_mode"]) || "full",
     routedIntent: detail.routed_intent ?? null,
@@ -141,9 +148,9 @@ export function mapDetailToTurn(detail: RunDetailResponse): TurnState {
     llmCallCount: llmCount,
     traces,
     startedAtMs: null,
-    errorCode: null,
+    errorCode: detail.status === "TIMED_OUT" ? "TIMED_OUT" : null,
     errorMessage: detail.error_message ?? null,
-    retryable: false,
+    retryable: detail.status === "TIMED_OUT" || detail.status === "FAILED",
   };
 }
 
@@ -289,6 +296,19 @@ export function reduceTurnEvent(
   }
   if (event === "cancelled") {
     return { ...prev, status: "CANCELLED", auditStage: null };
+  }
+  if (event === "timeout") {
+    return {
+      ...prev,
+      status: "TIMED_OUT",
+      auditStage: null,
+      errorCode: "TIMED_OUT",
+      errorMessage:
+        typeof p.message === "string" && p.message
+          ? p.message
+          : "核查任务超出总预算，已完成步骤已保留。",
+      retryable: true,
+    };
   }
   if (event === "error") {
     return {

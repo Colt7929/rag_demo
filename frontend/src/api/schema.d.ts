@@ -520,6 +520,16 @@ export interface components {
             /** Supports Json Mode */
             supports_json_mode: boolean;
             /**
+             * Reasoning Capable
+             * @default false
+             */
+            reasoning_capable: boolean;
+            /**
+             * Default Thinking Level
+             * @default off
+             */
+            default_thinking_level: string;
+            /**
              * Description
              * @default
              */
@@ -535,6 +545,23 @@ export interface components {
                     [key: string]: string;
                 };
             };
+            /** Preset Details */
+            preset_details?: {
+                [key: string]: {
+                    [key: string]: components["schemas"]["PresetRoleDetail"];
+                };
+            };
+        };
+        /** PresetRoleDetail */
+        PresetRoleDetail: {
+            /** Model */
+            model: string;
+            /** Thinking Level */
+            thinking_level?: string | null;
+            /** Thinking Budget */
+            thinking_budget?: number | null;
+            /** Max Output Tokens */
+            max_output_tokens?: number | null;
         };
         /** ProjectCreateRequest */
         ProjectCreateRequest: {
@@ -638,6 +665,11 @@ export interface components {
              * @default 0
              */
             estimated_cost_cny: number;
+            /**
+             * Billed Cost Cny
+             * @default 0
+             */
+            billed_cost_cny: number;
             /**
              * Created At
              * Format: date-time
@@ -752,6 +784,16 @@ export interface components {
              * @default 0
              */
             completion_tokens: number;
+            /**
+             * Reasoning Tokens
+             * @default 0
+             */
+            reasoning_tokens: number;
+            /**
+             * Retry Count
+             * @default 0
+             */
+            retry_count: number;
         };
         /** ValidationError */
         ValidationError: {
@@ -803,9 +845,8 @@ export interface components {
             /**
              * Model Preset
              * @default balanced
-             * @enum {string}
              */
-            model_preset: "balanced" | "single";
+            model_preset: string;
             /** Single Model Id */
             single_model_id?: string | null;
             /**

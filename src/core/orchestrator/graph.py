@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway
+from src.core.gateway.types import LLMTimeoutError
 from src.core.orchestrator.helpers import (
     CHITCHAT_SUGGESTIONS,
     EMPTY_SCOPE_SUGGESTIONS,
@@ -60,6 +62,27 @@ class GraphState(TypedDict, total=False):
     suggested_questions: list[str]
 
 
+class RunTimeoutError(Exception):
+    """Raised when the overall run budget is exhausted with no deliverable draft."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class RunBudget:
+    """Monotonic per-run time budget shared by online SSE and offline evaluation."""
+
+    def __init__(self, total_s: float) -> None:
+        self.total_s = max(1.0, float(total_s))
+        self._deadline = time.monotonic() + self.total_s
+
+    def remaining_s(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def can_afford(self, min_s: float) -> bool:
+        return self.remaining_s() >= min_s
+
+
 class RunContext:
     """Mutable per-run context keeping heavy objects out of LangGraph state."""
 
@@ -75,6 +98,7 @@ class RunContext:
         high_conf: Optional[float] = None,
         low_conf: Optional[float] = None,
         entity_cov_min: Optional[float] = None,
+        run_timeout_s: Optional[float] = None,
     ) -> None:
         settings = get_settings()
         self.run_id = run_id
@@ -85,6 +109,9 @@ class RunContext:
         self.emit_cb = emit_cb
         self.inline_contexts = inline_contexts
         self.single_model_id = req.single_model_id if req.model_preset == "single" else None
+        self.budget = RunBudget(
+            run_timeout_s if run_timeout_s is not None else self._default_budget_s(settings)
+        )
         self.high_conf = settings.crag_high_conf if high_conf is None else high_conf
         self.low_conf = settings.crag_low_conf if low_conf is None else low_conf
         self.entity_cov_min = (
@@ -96,11 +123,36 @@ class RunContext:
         self.ev_to_alias: dict[str, str] = {}
         self.total_tokens = 0
         self.estimated_cost_cny = 0.0
+        self.billed_cost_cny = 0.0
         self.llm_call_count = 0
         self.routed_intent: Optional[str] = None
         self.skipped_sentences: list[dict[str, Any]] = []
         self.empty_scope_units: set[str] = set()
         self._step_seq = 0
+
+    def _default_budget_s(self, settings: Any) -> float:
+        if self.req.model_preset == "reasoning_balanced":
+            return float(settings.reasoning_run_timeout_s)
+        if self.single_model_id:
+            cat = getattr(self.gateway, "catalog", None)
+            spec = cat.models.get(self.single_model_id) if cat else None
+            if spec is not None and spec.reasoning_capable:
+                return float(settings.reasoning_run_timeout_s)
+        return float(settings.run_timeout_s)
+
+    async def complete_json(self, role: str, prompt: Any, schema: type[Any]) -> Any:
+        rem = self.budget.remaining_s()
+        if rem <= 1.0:
+            raise RunTimeoutError(f"核查任务超出总预算 ({self.budget.total_s:.0f}s)")
+        return await self.gateway.complete_json(
+            role,
+            prompt,
+            schema,
+            model_preset=self.req.model_preset,
+            single_model_id=self.single_model_id,
+            use_cache=self.req.use_cache,
+            budget_remaining_s=rem,
+        )
 
 
     def now_ms(self) -> int:
@@ -113,6 +165,7 @@ class RunContext:
     def record_llm(self, result: Any) -> None:
         self.total_tokens += result.prompt_tokens + result.completion_tokens
         self.estimated_cost_cny += result.estimated_cost_cny
+        self.billed_cost_cny += float(getattr(result, "billed_cost_cny", result.estimated_cost_cny))
         self.llm_call_count += 1
 
     def add_trace(
@@ -128,6 +181,8 @@ class RunContext:
         payload: Optional[dict[str, Any]] = None,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        retry_count: int = 0,
     ) -> None:
         self._step_seq += 1
         self.traces.append(
@@ -144,6 +199,8 @@ class RunContext:
                 "payload_json": payload,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "reasoning_tokens": reasoning_tokens,
+                "retry_count": retry_count,
             }
         )
 
@@ -193,31 +250,31 @@ def build_verification_graph(ctx: RunContext):
         started = ctx.now_ms()
         if ctx.req.force_mode:
             intent = ctx.req.force_mode.upper()
-            method, reply, p_tok, c_tok = "rule", "", 0, 0
+            method, reply, p_tok, c_tok, r_tok, retries = "rule", "", 0, 0, 0, 0
         else:
             rule_hit = rule_route_intent(ctx.req.user_input)
             if rule_hit == "CHITCHAT":
                 intent, method = "CHITCHAT", "rule"
                 reply = "你好！我可以帮你多文档核查事实陈述或解答需溯源的问题。请直接输入要核查的内容。"
-                p_tok, c_tok = 0, 0
+                p_tok, c_tok, r_tok, retries = 0, 0, 0, 0
             else:
                 ir_vars: dict[str, Any] = {"user_input": ctx.req.user_input}
                 if ctx.req.conversation_history:
                     ir_vars["conversation_history"] = ctx.req.conversation_history
                 prompt = render_prompt("intent_router", ir_vars)
-                res = await ctx.gateway.complete_json(
-                    "intent_router", prompt, IntentOutput,
-                    single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-                )
+                res = await ctx.complete_json("intent_router", prompt, IntentOutput)
                 ctx.record_llm(res)
                 intent, method = res.data.intent, "llm"
                 reply = res.data.direct_reply if intent == "CHITCHAT" else ""
                 p_tok, c_tok = res.prompt_tokens, res.completion_tokens
+                r_tok = getattr(res, "reasoning_tokens", 0)
+                retries = getattr(res, "retry_count", 0)
         ctx.routed_intent = intent
         ctx.add_trace(
             "intent_router", started_offset_ms=started,
             payload={"routed_intent": intent, "router_method": method},
             prompt_tokens=p_tok, completion_tokens=c_tok,
+            reasoning_tokens=r_tok, retry_count=retries,
         )
         await ctx.emit(
             "intent_routed",
@@ -256,19 +313,18 @@ def build_verification_graph(ctx: RunContext):
                 "item_type": item_type,
             }]
             skipped: list[dict[str, Any]] = []
-            p_tok = c_tok = 0
+            p_tok = c_tok = r_tok = retries = 0
         else:
             mode = "question_verify" if intent == "QUESTION_VERIFY" else "claim_verify"
             dec_vars: dict[str, Any] = {"mode": mode, "user_input": ctx.req.user_input}
             if ctx.req.conversation_history:
                 dec_vars["conversation_history"] = ctx.req.conversation_history
             prompt = render_prompt("decomposer", dec_vars)
-            res = await ctx.gateway.complete_json(
-                "decomposer", prompt, DecomposeOutput,
-                single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-            )
+            res = await ctx.complete_json("decomposer", prompt, DecomposeOutput)
             ctx.record_llm(res)
             p_tok, c_tok = res.prompt_tokens, res.completion_tokens
+            r_tok = getattr(res, "reasoning_tokens", 0)
+            retries = getattr(res, "retry_count", 0)
             raw_units = res.data.units[:5] or []
             if not raw_units:
                 units = [{
@@ -291,6 +347,7 @@ def build_verification_graph(ctx: RunContext):
             "decomposer", started_offset_ms=started,
             payload={"unit_count": len(units), "skipped_count": len(skipped)},
             prompt_tokens=p_tok, completion_tokens=c_tok,
+            reasoning_tokens=r_tok, retry_count=retries,
         )
         await ctx.emit("decomposed", {"units": units, "skipped_sentences": skipped})
         return {"units": units, "skipped_sentences": skipped}
@@ -340,15 +397,12 @@ def build_verification_graph(ctx: RunContext):
             if cov < ctx.entity_cov_min:
                 need_r2 = True
                 gap_note = f"灰区得分 {r1.top_score:.2f} 且前3证据核心实体覆盖率仅 {cov:.2f}"
-        if not need_r2:
+        if not need_r2 or not ctx.budget.can_afford(35.0):
             return [_cand_to_dict(c) for c in r1.candidates], False
 
         rw_started = ctx.now_ms()
         rw_prompt = render_prompt("query_rewriter", {"item_text": query, "gap_note": gap_note})
-        rw_res = await ctx.gateway.complete_json(
-            "query_rewriter", rw_prompt, RewriteOutput,
-            single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-        )
+        rw_res = await ctx.complete_json("query_rewriter", rw_prompt, RewriteOutput)
         ctx.record_llm(rw_res)
         rewritten = rw_res.data.rewritten_query
         await ctx.emit(
@@ -374,6 +428,8 @@ def build_verification_graph(ctx: RunContext):
             rerank_top_score=round(merged.top_score, 4), rewritten_query=rewritten,
             top_candidates=[c.to_trace_dict() for c in merged.trace_candidates[:8]],
             prompt_tokens=rw_res.prompt_tokens, completion_tokens=rw_res.completion_tokens,
+            reasoning_tokens=getattr(rw_res, "reasoning_tokens", 0),
+            retry_count=getattr(rw_res, "retry_count", 0),
         )
         short_circuit = merged.top_score < ctx.low_conf
         return [_cand_to_dict(c) for c in merged.candidates], short_circuit
@@ -447,15 +503,14 @@ def build_verification_graph(ctx: RunContext):
                 "ablation_direct",
                 {"mode": ctx.cfg.mode, "user_input": unit["item_text"], "evidence_items": ev_items},
             )
-            ab_res = await ctx.gateway.complete_json(
-                "ablation_direct", ab_prompt, AblationDirectOutput,
-                single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-            )
+            ab_res = await ctx.complete_json("ablation_direct", ab_prompt, AblationDirectOutput)
             ctx.record_llm(ab_res)
             ctx.add_trace(
                 "ablation_direct", started_offset_ms=v_started, sub_item_id=item_id,
                 payload={"verdict": ab_res.data.verdict},
                 prompt_tokens=ab_res.prompt_tokens, completion_tokens=ab_res.completion_tokens,
+                reasoning_tokens=getattr(ab_res, "reasoning_tokens", 0),
+                retry_count=getattr(ab_res, "retry_count", 0),
             )
             verdict = {
                 "item_id": item_id, "seq_no": unit["seq_no"],
@@ -488,15 +543,14 @@ def build_verification_graph(ctx: RunContext):
                 "evidence_groups": evidence_groups,
             },
         )
-        v_res = await ctx.gateway.complete_json(
-            "verifier", v_prompt, VerifierOutput,
-            single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-        )
+        v_res = await ctx.complete_json("verifier", v_prompt, VerifierOutput)
         ctx.record_llm(v_res)
         ctx.add_trace(
             "verifier", started_offset_ms=v_started, sub_item_id=item_id,
             payload={"verdict": v_res.data.verdict, "conflict_type": v_res.data.conflict_type},
             prompt_tokens=v_res.prompt_tokens, completion_tokens=v_res.completion_tokens,
+            reasoning_tokens=getattr(v_res, "reasoning_tokens", 0),
+            retry_count=getattr(v_res, "retry_count", 0),
         )
         verdict = {
             "item_id": item_id, "seq_no": unit["seq_no"],
@@ -515,7 +569,22 @@ def build_verification_graph(ctx: RunContext):
 
     async def node_retrieve_and_verify(state: GraphState) -> GraphState:
         units = state.get("units", [])
-        results = await asyncio.gather(*(_verify_single_unit(u) for u in units))
+
+        async def _safe_unit(u: dict[str, Any]):
+            try:
+                return await _verify_single_unit(u)
+            except (LLMTimeoutError, RunTimeoutError) as exc:
+                verdict = {
+                    "item_id": u["item_id"], "seq_no": u["seq_no"],
+                    "item_text": u["item_text"], "item_type": u["item_type"],
+                    "verdict": "INSUFFICIENT", "conflict_type": None,
+                    "conflict_point": None, "doc_stances": [],
+                    "rationale": f"该子项核查超时，已降级保留其他子项结果：{exc}",
+                }
+                await ctx.emit("unit_verified", {**verdict, "duration_ms": 0})
+                return verdict, None
+
+        results = await asyncio.gather(*(_safe_unit(u) for u in units))
         verdicts: list[dict[str, Any]] = []
         for v, ab in results:
             verdicts.append(v)
@@ -584,6 +653,8 @@ def build_verification_graph(ctx: RunContext):
         syn_out: Optional[SynthesizerOutput] = None
         cleaned_md = ""
 
+        best_draft: Optional[tuple[SynthesizerOutput, str, bool, dict[str, bool]]] = None
+
         for attempt in range(2):
             stage = "revising" if attempt == 1 else "synthesizing"
             await ctx.emit(
@@ -600,10 +671,18 @@ def build_verification_graph(ctx: RunContext):
                     "evidence_items": evidence_items,
                 },
             )
-            s_res = await ctx.gateway.complete_json(
-                "synthesizer", s_prompt, SynthesizerOutput,
-                single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
-            )
+            try:
+                s_res = await ctx.complete_json("synthesizer", s_prompt, SynthesizerOutput)
+            except (LLMTimeoutError, RunTimeoutError) as exc:
+                if attempt == 1 and best_draft is not None:
+                    syn_out, cleaned_md, hard_ok, alias_ok = best_draft
+                    audit_ok = False
+                    ctx.add_trace(
+                        "synthesizer_revise", started_offset_ms=s_t0,
+                        payload={"revision_no": 1, "degraded_from_revise": True, "reason": str(exc)},
+                    )
+                    break
+                raise
             ctx.record_llm(s_res)
             syn_out = s_res.data
             cleaned_md = sanitize_answer_markdown(syn_out.answer_markdown)
@@ -612,6 +691,8 @@ def build_verification_graph(ctx: RunContext):
                 started_offset_ms=s_t0,
                 payload={"revision_no": attempt},
                 prompt_tokens=s_res.prompt_tokens, completion_tokens=s_res.completion_tokens,
+                reasoning_tokens=getattr(s_res, "reasoning_tokens", 0),
+                retry_count=getattr(s_res, "retry_count", 0),
             )
 
             await ctx.emit(
@@ -635,19 +716,27 @@ def build_verification_graph(ctx: RunContext):
                     "answer_markdown": cleaned_md,
                 },
             )
-            f_res = await ctx.gateway.complete_json(
-                "faithfulness_auditor", f_prompt, FaithfulnessAuditOutput,
-                single_model_id=ctx.single_model_id, use_cache=ctx.req.use_cache,
+            f_res = await ctx.complete_json(
+                "faithfulness_auditor", f_prompt, FaithfulnessAuditOutput
             )
             ctx.record_llm(f_res)
             ctx.add_trace(
                 "faithfulness_auditor", started_offset_ms=f_t0,
                 payload={"passed": f_res.data.passed, "hard_ok": hard_ok, "revision_no": attempt},
                 prompt_tokens=f_res.prompt_tokens, completion_tokens=f_res.completion_tokens,
+                reasoning_tokens=getattr(f_res, "reasoning_tokens", 0),
+                retry_count=getattr(f_res, "retry_count", 0),
             )
             all_issues = hard_issues + list(f_res.data.issues)
             audit_ok = hard_ok and f_res.data.passed
+            best_draft = (syn_out, cleaned_md, hard_ok, dict(alias_ok))
             if audit_ok or attempt == 1:
+                break
+            if not ctx.budget.can_afford(45.0):
+                ctx.add_trace(
+                    "synthesizer_revise", started_offset_ms=ctx.now_ms(),
+                    payload={"revision_no": 1, "skipped_low_budget": True, "remaining_s": round(ctx.budget.remaining_s(), 1)},
+                )
                 break
             revision_count = 1
             revision_feedback = "；".join(all_issues) or "请严格忠实原文并修复引用。"

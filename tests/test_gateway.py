@@ -94,7 +94,7 @@ def test_all_prompt_templates_render_and_cove_isolation() -> None:
     )
     for p in (p1, p2, p3, p4, p5, p6):
         assert p.version and len(p.messages) >= 2
-    assert (p1.version, p2.version, p5.version, p6.version) == ("2.0", "2.0", "2.0", "2.1")
+    assert (p1.version, p2.version, p5.version, p6.version) == ("2.0", "2.0", "2.1", "2.2")
     assert "历史已核查命题" not in p1.messages[-1]["content"]
     assert "历史已核查命题" not in p2.messages[-1]["content"]
     for p in (p5, p6):
@@ -197,3 +197,108 @@ def test_write_cache_handles_duplicate_key_race(tmp_path: Path) -> None:
     gw._write_cache(**payload)
     gw._write_cache(**payload)
     engine.dispose()
+
+
+def test_pi_param_normalization_clamps_minimax_and_disables_deepseek() -> None:
+    from src.core.gateway.adapters import normalize_params
+
+    cat = load_model_catalog()
+    mm = normalize_params(cat.models["MiniMax-M2.5"], requested_level="off")
+    assert mm.effective_thinking_level == "low"
+    assert mm.extra_body.get("enable_thinking") is True
+    assert mm.effective_max_tokens >= (mm.effective_thinking_budget or 0) + 512
+
+    dp = normalize_params(cat.models["deepseek-flash"], requested_level="off")
+    assert dp.extra_body == {"thinking": {"type": "disabled"}}
+
+    qm = normalize_params(cat.models["qwen-max"], requested_level="high")
+    assert qm.effective_thinking_level == "off" and qm.extra_body == {}
+
+
+def test_cache_key_isolated_by_thinking_params() -> None:
+    msgs = [{"role": "user", "content": "hi"}]
+    sh = compute_schema_hash(SampleOut)
+    k_off = compute_cache_key(
+        model_id="glm-5.2", prompt_version="2.0", messages=msgs, schema_hash=sh,
+        temperature=0.0, thinking_level="off",
+    )
+    k_low = compute_cache_key(
+        model_id="glm-5.2", prompt_version="2.0", messages=msgs, schema_hash=sh,
+        temperature=0.0, thinking_level="low", thinking_budget=512,
+    )
+    assert k_off != k_low
+
+
+@pytest.mark.asyncio
+async def test_gateway_streaming_timeout_retry_and_truncation_repair() -> None:
+    import asyncio
+    from src.core.gateway.types import LLMTimeoutError, TimeoutPolicy
+
+    class _FakeStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._chunks:
+                raise StopAsyncIteration
+            item = self._chunks.pop(0)
+            if isinstance(item, float):
+                await asyncio.sleep(item)
+                raise StopAsyncIteration
+            return item
+
+    def _chunk(c="", r="", fr=None, p=0, ct=0, rt=0):
+        u = SimpleNamespace(
+            prompt_tokens=p, completion_tokens=ct,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=rt),
+            prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+        ) if (p or ct) else None
+        return SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=c, reasoning_content=r), finish_reason=fr)],
+            usage=u,
+        )
+
+    # 1. Truncated finish_reason="length" triggers thinking=off repair
+    calls1: list[dict] = []
+    outcomes1 = [
+        _FakeStream([_chunk(r="long think", fr="length", p=10, ct=100, rt=100)]),
+        _FakeStream([_chunk(c='{"verdict": "SUPPORTED", "score": 5}', fr="stop", p=10, ct=12)]),
+    ]
+
+    async def create1(**kw):
+        calls1.append(kw)
+        return outcomes1.pop(0)
+
+    c1 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create1)))
+    gw1 = ModelGateway(
+        catalog=load_model_catalog(),
+        client_factory=lambda _s: c1,
+        timeout_policy=TimeoutPolicy(connect_s=2, first_chunk_s=2, chunk_idle_s=2, call_total_s=5),
+    )
+    rendered = RenderedPrompt(name="t", version="1.0", temperature=0.0, messages=[{"role": "user", "content": "x"}])
+    res = await gw1.complete_json("verifier", rendered, SampleOut, single_model_id="glm-5.2", thinking_level="low", use_cache=False)
+    assert res.repaired is True and res.reasoning_tokens == 100 and res.data.score == 5
+    assert calls1[1]["extra_body"] == {"enable_thinking": False}
+
+    # 2. First-chunk timeout retries once then raises LLMTimeoutError
+    attempts = 0
+
+    async def create2(**_kw):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(0.3)
+
+    c2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create2)))
+    gw2 = ModelGateway(
+        catalog=load_model_catalog(),
+        client_factory=lambda _s: c2,
+        max_retries=1,
+        sleep_fn=lambda _s: asyncio.sleep(0),
+        timeout_policy=TimeoutPolicy(connect_s=0.1, first_chunk_s=0.05, chunk_idle_s=0.1, call_total_s=0.5),
+    )
+    with pytest.raises(LLMTimeoutError):
+        await gw2.complete_json("verifier", rendered, SampleOut, single_model_id="qwen-plus", use_cache=False)
+    assert attempts == 2

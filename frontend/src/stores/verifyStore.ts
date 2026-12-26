@@ -47,7 +47,7 @@ const emptyMirror = {
   status: "IDLE" as RunStatus,
   userInput: "",
   selectedDocIds: null as string[] | null,
-  modelPreset: "balanced" as "balanced" | "single",
+  modelPreset: "balanced" as string,
   singleModelId: null as string | null,
   pipelineMode: "full" as VerifyStreamRequest["pipeline_mode"],
   routedIntent: null as string | null,
@@ -326,7 +326,7 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
       const st = get();
       if (st.status === "COMPLETED" && st.runId) {
         void get().loadRun(st.runId, { silent: true });
-      } else if (st.status === "RUNNING" && st.runId) {
+      } else if (st.status === "RUNNING" && st.runId && !st.runId.startsWith("__pending__")) {
         get().resumePolling(st.runId);
       } else if (st.status === "STARTING") {
         patchActiveTurn({
@@ -342,6 +342,18 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
       streamingTempId = null;
       if ((err as Error)?.name === "AbortError") {
         set({ sseConnected: false });
+        return;
+      }
+      const cur = get();
+      const realId =
+        cur.activeRunId && !cur.activeRunId.startsWith("__pending__")
+          ? cur.activeRunId
+          : cur.runId && !cur.runId.startsWith("__pending__")
+            ? cur.runId
+            : null;
+      if (realId) {
+        set({ sseConnected: false });
+        get().resumePolling(realId);
         return;
       }
       patchActiveTurn({
@@ -491,9 +503,12 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
   resumePolling: (runId) => {
     get().stopPolling();
     const myPollSeq = ++pollSeq;
+    let attempts = 0;
+    const maxAttempts = 120;
     set({ pollingActive: true });
     const tick = async () => {
       if (myPollSeq !== pollSeq || !get().pollingActive) return;
+      attempts += 1;
       const { data, error } = await apiClient.GET("/api/runs/{run_id}", {
         params: { path: { run_id: runId } },
       });
@@ -506,13 +521,15 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
         }
         const mapped = mapDetailToTurn(data);
         set((state) => {
-          const turns = upsertTurn(state.turns, mapped);
+          const prev = state.turns.find((t) => t.runId === runId);
+          const merged = mergeHydratedTurn(prev, mapped);
+          const turns = upsertTurn(state.turns, merged);
           const isFocus = state.runId === runId || state.activeRunId === runId || state.turns.length <= 1;
           return {
             ...state,
-            ...(isFocus ? mirrorOf(mapped) : {}),
+            ...(isFocus ? mirrorOf(merged) : {}),
             turns,
-            activeRunId: mapped.status === "RUNNING" ? mapped.runId : (state.activeRunId === runId ? null : state.activeRunId),
+            activeRunId: merged.status === "RUNNING" ? merged.runId : (state.activeRunId === runId ? null : state.activeRunId),
           };
         });
         if (data.status !== "RUNNING") {
@@ -520,7 +537,15 @@ export const useVerifyStore = create<VerifyStoreState>((set, get) => ({
           return;
         }
       }
-      pollTimer = setTimeout(() => void tick(), 1500);
+      if (attempts >= maxAttempts) {
+        set({ pollingActive: false });
+        return;
+      }
+      const delay =
+        attempts <= 3
+          ? 1500
+          : Math.min(5000, Math.round(1500 * Math.pow(1.15, Math.min(attempts - 3, 10))));
+      pollTimer = setTimeout(() => void tick(), delay);
     };
     pollTimer = setTimeout(() => void tick(), 1500);
   },

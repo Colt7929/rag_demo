@@ -151,7 +151,12 @@ class HybridRetriever:
             return []
         reranker = self._store.get_reranker()
         pairs = [[query, c.content] for c in cands]
-        raw_scores = reranker.predict(pairs)
+        lock = getattr(self._store, "_gpu_thread_lock", None)
+        if lock is not None:
+            with lock:
+                raw_scores = reranker.predict(pairs)
+        else:
+            raw_scores = reranker.predict(pairs)
         for cand, raw in zip(cands, raw_scores):
             cand.rerank_score = sigmoid(float(raw))
         cands.sort(key=lambda c: c.rerank_score, reverse=True)

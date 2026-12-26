@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
+import logging
 import os
 import re
 import threading
@@ -41,6 +43,30 @@ def get_gpu_semaphore() -> asyncio.Semaphore:
     return sem
 
 _TOKEN_FILTER_RE = re.compile(r"^[\s\W_]+$", re.UNICODE)
+_LOGGER = logging.getLogger(__name__)
+
+
+def _resolve_chroma_path(chroma_dir: Path) -> str:
+    """Return an ASCII-safe path for Chroma hnswlib on Windows when possible."""
+    resolved = chroma_dir.resolve()
+    raw = str(resolved)
+    if os.name != "nt" or raw.isascii():
+        return raw
+    try:
+        rel = os.path.relpath(resolved, Path.cwd().resolve())
+        if rel.isascii():
+            return rel
+    except ValueError:
+        pass
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(raw, buf, 1024)
+        if n > 0 and buf.value.isascii():
+            return buf.value
+    except Exception:
+        pass
+    _LOGGER.warning("Chroma path contains non-ASCII chars; hnswlib may fail: %s", raw)
+    return raw
 
 
 def tokenize_zh(text: str) -> list[str]:
@@ -94,13 +120,16 @@ class TriStore:
 
         self._chroma_dir.mkdir(parents=True, exist_ok=True)
         self._bm25_path.parent.mkdir(parents=True, exist_ok=True)
-        self._chroma = chroma_client or chromadb.PersistentClient(path=str(self._chroma_dir))
+        self._collection_name = collection_name
+        chroma_path = _resolve_chroma_path(self._chroma_dir)
+        self._chroma = chroma_client or chromadb.PersistentClient(path=chroma_path)
         self._collection = self._chroma.get_or_create_collection(
             name=collection_name, metadata={"hnsw:space": "cosine"}
         )
         self._embedder = embedder
         self._reranker = reranker
         self._model_lock = threading.Lock()
+        self._gpu_thread_lock = threading.Lock()
         self._bm25_lock = threading.RLock()
         self._bm25_rebuild_lock = threading.Lock()
         self._bm25_snap = _BM25Snapshot(None, [], [], [])
@@ -210,13 +239,19 @@ class TriStore:
             return []
         embedder = self.get_embedder()
         vecs: list[list[float]] = []
-        for i in range(0, len(texts), self._batch_size):
-            batch = texts[i : i + self._batch_size]
-            arr = embedder.encode(
-                batch, normalize_embeddings=True, show_progress_bar=False
-            )
-            vecs.extend([v.tolist() if hasattr(v, "tolist") else list(v) for v in arr])
+        with self._gpu_thread_lock:
+            for i in range(0, len(texts), self._batch_size):
+                batch = texts[i : i + self._batch_size]
+                arr = embedder.encode(
+                    batch, normalize_embeddings=True, show_progress_bar=False
+                )
+                vecs.extend([v.tolist() if hasattr(v, "tolist") else list(v) for v in arr])
         return vecs
+
+    def warmup_models_sync(self) -> None:
+        """Preload embedder and reranker into GPU/CPU memory once."""
+        self.get_embedder()
+        self.get_reranker()
 
 
     def rebuild_bm25_sync(self, *, include_doc_id: Optional[uuid.UUID] = None) -> int:
@@ -460,6 +495,36 @@ class TriStore:
             "chroma_removed": len(orphans_in_chroma),
             "bm25_rebuilt": bm25_rebuilt,
         }
+
+    def rebuild_chroma_from_pg(self) -> int:
+        """Drop and recreate the Chroma collection strictly from READY PG chunks."""
+        try:
+            self._chroma.delete_collection(name=self._collection_name)
+        except Exception:
+            pass
+        self._collection = self._chroma.get_or_create_collection(
+            name=self._collection_name, metadata={"hnsw:space": "cosine"}
+        )
+        with self._sf() as session:
+            rows = session.execute(
+                select(EvidenceChunk.ev_id, EvidenceChunk.doc_id, EvidenceChunk.content)
+                .join(Document, EvidenceChunk.doc_id == Document.doc_id)
+                .where(Document.status == "READY")
+            ).all()
+        if not rows:
+            return 0
+        ids = [r[0] for r in rows]
+        metas = [{"doc_id": str(r[1])} for r in rows]
+        texts = [r[2] for r in rows]
+        vecs = self._encode_texts(texts)
+        step = 200
+        for i in range(0, len(ids), step):
+            self._collection.upsert(
+                ids=ids[i : i + step],
+                embeddings=vecs[i : i + step],
+                metadatas=metas[i : i + step],
+            )
+        return int(self._collection.count())
 
     async def reconcile_on_startup(self) -> dict[str, int]:
         """Heal BM25 and Chroma drift against PostgreSQL READY documents."""

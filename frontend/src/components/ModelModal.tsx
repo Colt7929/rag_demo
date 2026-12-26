@@ -48,6 +48,7 @@ export function ModelModal() {
                     <th className="whitespace-nowrap px-3 py-2 font-medium">平台</th>
                     <th className="whitespace-nowrap px-3 py-2 font-medium">输入单价</th>
                     <th className="whitespace-nowrap px-3 py-2 font-medium">输出单价</th>
+                    <th className="whitespace-nowrap px-3 py-2 font-medium">思考能力</th>
                     <th className="whitespace-nowrap px-3 py-2 font-medium">JSON</th>
                   </tr>
                 </thead>
@@ -63,30 +64,53 @@ export function ModelModal() {
                       <td className="whitespace-nowrap px-3 py-2 text-[var(--color-text-secondary)]">{m.provider}</td>
                       <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">¥{m.input_price_per_1m.toFixed(2)}</td>
                       <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">¥{m.output_price_per_1m.toFixed(2)}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[11px] text-[var(--color-text-secondary)]">
+                        {m.reasoning_capable ? `可控（默认 ${m.default_thinking_level || "off"}）` : "无思考"}
+                      </td>
                       <td className="whitespace-nowrap px-3 py-2">{m.supports_json_mode ? "支持" : "兼容解析"}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {Object.entries(data.presets || {}).map(([presetName, roles]) => (
-              <div key={presetName}>
-                <h4 className="mb-1.5 text-[13px] font-semibold text-[var(--color-text)]">
-                  预设路由：{presetName}
-                </h4>
-                <div className="grid gap-1.5 sm:grid-cols-2">
-                  {Object.entries(roles).map(([role, modelId]) => (
-                    <div
-                      key={role}
-                      className="flex items-center justify-between rounded-[6px] border border-[var(--color-border)] bg-[var(--color-subtle)]/70 px-2.5 py-1.5 text-[12px]"
-                    >
-                      <span className="text-[var(--color-text-secondary)]">{ROLE_LABEL[role] || role}</span>
-                      <span className="font-mono text-[var(--color-text)]">{modelId}</span>
-                    </div>
-                  ))}
+            {Object.entries(data.presets || {}).map(([presetName, roles]) => {
+              const details = (data.preset_details || {})[presetName] || {};
+              return (
+                <div key={presetName}>
+                  <h4 className="mb-1.5 text-[13px] font-semibold text-[var(--color-text)]">
+                    预设路由：{presetName}
+                  </h4>
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    {Object.entries(roles).map(([role, modelId]) => {
+                      const rt = details[role];
+                      const thinkBadge = rt?.thinking_level
+                        ? rt.thinking_level === "off"
+                          ? "off"
+                          : rt.thinking_budget
+                            ? `${rt.thinking_level}·${rt.thinking_budget}`
+                            : rt.thinking_level
+                        : null;
+                      return (
+                        <div
+                          key={role}
+                          className="flex items-center justify-between gap-2 rounded-[6px] border border-[var(--color-border)] bg-[var(--color-subtle)]/70 px-2.5 py-1.5 text-[12px]"
+                        >
+                          <span className="text-[var(--color-text-secondary)]">{ROLE_LABEL[role] || role}</span>
+                          <span className="flex items-center gap-1.5 font-mono text-[var(--color-text)]">
+                            <span>{modelId}</span>
+                            {thinkBadge && (
+                              <span className="rounded bg-[var(--color-card)] px-1 py-0.5 text-[10px] text-[var(--color-text-muted)] border border-[var(--color-border)]">
+                                {thinkBadge}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </DialogContent>

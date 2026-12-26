@@ -44,14 +44,16 @@ def aggregate_overall_verdict(verdicts: list[str]) -> str:
 
 
 def normalize_for_match(text: str) -> str:
-    """NFKC full/half-width normalize and strip all whitespace."""
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).lower()
+    """NFKC normalize, unify Unicode dashes, and strip all whitespace."""
+    norm = unicodedata.normalize("NFKC", text or "")
+    norm = norm.translate({ord("–"): "-", ord("—"): "-", ord("−"): "-", ord("－"): "-"})
+    return re.sub(r"\s+", "", norm).lower()
 
 
-def quote_overlap_score(quoted_span: str, source_text: str) -> float:
-    """Return 1.0 for normalized substring match, else best contiguous window ratio."""
-    q = normalize_for_match(quoted_span)
-    s = normalize_for_match(source_text)
+_ELLIPSIS_SPLIT_RE = re.compile(r"\.{3,}|…+")
+
+
+def _match_single_span(q: str, s: str) -> float:
     if not q or not s:
         return 0.0
     if q in s:
@@ -60,7 +62,6 @@ def quote_overlap_score(quoted_span: str, source_text: str) -> float:
     if len(s) <= q_len:
         return difflib.SequenceMatcher(None, q, s).ratio()
     best = 0.0
-    # Slide window of length q_len across source to reject scattered-char false positives.
     limit = len(s) - q_len + 1
     for i in range(limit):
         window = s[i : i + q_len]
@@ -70,6 +71,28 @@ def quote_overlap_score(quoted_span: str, source_text: str) -> float:
             if best >= 0.999:
                 break
     return best
+
+
+def quote_overlap_score(quoted_span: str, source_text: str) -> float:
+    """Return 1.0 for normalized substring match, ordered ellipsis check, else window ratio."""
+    s = normalize_for_match(source_text)
+    if not s:
+        return 0.0
+    if _ELLIPSIS_SPLIT_RE.search(quoted_span or ""):
+        parts = [normalize_for_match(p) for p in _ELLIPSIS_SPLIT_RE.split(quoted_span or "")]
+        parts = [p for p in parts if len(p) >= 4]
+        if len(parts) >= 2:
+            cursor = 0
+            scores: list[float] = []
+            for p in parts:
+                idx = s.find(p, cursor)
+                if idx != -1:
+                    scores.append(1.0)
+                    cursor = idx + len(p)
+                else:
+                    scores.append(_match_single_span(p, s[cursor:]))
+            return min(scores)
+    return _match_single_span(normalize_for_match(quoted_span), s)
 
 
 def _numbers_consistent(quoted_span: str, source_text: str) -> bool:

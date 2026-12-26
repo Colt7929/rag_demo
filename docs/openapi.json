@@ -1601,6 +1601,16 @@
             "type": "boolean",
             "title": "Supports Json Mode"
           },
+          "reasoning_capable": {
+            "type": "boolean",
+            "title": "Reasoning Capable",
+            "default": false
+          },
+          "default_thinking_level": {
+            "type": "string",
+            "title": "Default Thinking Level",
+            "default": "off"
+          },
           "description": {
             "type": "string",
             "title": "Description",
@@ -1636,6 +1646,16 @@
             },
             "type": "object",
             "title": "Presets"
+          },
+          "preset_details": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/PresetRoleDetail"
+              },
+              "type": "object"
+            },
+            "type": "object",
+            "title": "Preset Details"
           }
         },
         "type": "object",
@@ -1644,6 +1664,52 @@
           "presets"
         ],
         "title": "ModelsResponse"
+      },
+      "PresetRoleDetail": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "thinking_level": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thinking Level"
+          },
+          "thinking_budget": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thinking Budget"
+          },
+          "max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Output Tokens"
+          }
+        },
+        "type": "object",
+        "required": [
+          "model"
+        ],
+        "title": "PresetRoleDetail"
       },
       "ProjectCreateRequest": {
         "properties": {
@@ -1929,6 +1995,11 @@
             "title": "Estimated Cost Cny",
             "default": 0.0
           },
+          "billed_cost_cny": {
+            "type": "number",
+            "title": "Billed Cost Cny",
+            "default": 0.0
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -2207,6 +2278,16 @@
             "type": "integer",
             "title": "Completion Tokens",
             "default": 0
+          },
+          "reasoning_tokens": {
+            "type": "integer",
+            "title": "Reasoning Tokens",
+            "default": 0
+          },
+          "retry_count": {
+            "type": "integer",
+            "title": "Retry Count",
+            "default": 0
           }
         },
         "type": "object",
@@ -2372,10 +2453,6 @@
           },
           "model_preset": {
             "type": "string",
-            "enum": [
-              "balanced",
-              "single"
-            ],
             "title": "Model Preset",
             "default": "balanced"
           },

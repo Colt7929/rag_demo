@@ -10,7 +10,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Optional
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.config import get_settings
@@ -69,10 +69,37 @@ def configure_database(database_url: str) -> Engine:
     return _engine
 
 
+_ADDITIVE_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("verification_runs", "billed_cost_cny", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
+    ("execution_traces", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("execution_traces", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("llm_cache", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("llm_cache", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_additive_columns(target: Engine) -> None:
+    """Idempotently add new nullable/defaulted columns without losing live data."""
+    with target.begin() as conn:
+        dialect = target.dialect.name
+        if dialect == "postgresql":
+            for tbl, col, ddl in _ADDITIVE_COLUMNS:
+                conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {ddl}"))
+        elif dialect == "sqlite":
+            for tbl, col, ddl in _ADDITIVE_COLUMNS:
+                existing = {
+                    row[1] for row in conn.execute(text(f"PRAGMA table_info({tbl})")).all()
+                }
+                if col not in existing:
+                    sq_ddl = ddl.replace("DOUBLE PRECISION", "REAL")
+                    conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {sq_ddl}"))
+
+
 def init_db(engine: Optional[Engine] = None) -> None:
-    """Create all 9 core tables idempotently."""
+    """Create all 9 core tables and apply additive columns idempotently."""
     target = engine or get_engine()
     Base.metadata.create_all(bind=target)
+    _ensure_additive_columns(target)
 
 
 @contextmanager

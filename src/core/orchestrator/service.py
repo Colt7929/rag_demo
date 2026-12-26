@@ -10,7 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.core.gateway.model_gateway import ModelGateway
-from src.core.orchestrator.graph import EmitCallback, RunContext, build_verification_graph
+from src.core.gateway.types import LLMTimeoutError
+from src.core.orchestrator.graph import (
+    EmitCallback,
+    RunContext,
+    RunTimeoutError,
+    build_verification_graph,
+)
 from src.core.orchestrator.schemas import (
     InlineContext,
     VerificationRequest,
@@ -51,6 +57,7 @@ def _persist_run_final_sync(
     total_latency_ms: int,
     total_tokens: int,
     estimated_cost_cny: float,
+    billed_cost_cny: float = 0.0,
     error_message: Optional[str] = None,
     suggested_questions: Optional[list[str]] = None,
 ) -> None:
@@ -72,6 +79,7 @@ def _persist_run_final_sync(
         run.total_latency_ms = total_latency_ms
         run.total_tokens = total_tokens
         run.estimated_cost_cny = round(estimated_cost_cny, 6)
+        run.billed_cost_cny = round(billed_cost_cny, 6)
         run.error_message = error_message
 
         for v in verdicts:
@@ -189,6 +197,7 @@ async def run_verification_stream(
     retriever: Any,
     session_factory: Optional[sessionmaker[Session]] = None,
     inline_contexts: Optional[list[InlineContext]] = None,
+    run_timeout_s: Optional[float] = None,
 ) -> VerificationResult:
     """Execute 6-stage pipeline, emit events, and always persist traces."""
     run_uuid = await asyncio.to_thread(_create_run_record_sync, session_factory, req)
@@ -226,6 +235,7 @@ async def run_verification_stream(
         retriever=retriever,
         emit_cb=_wrapped_emit,
         inline_contexts=inline_contexts,
+        run_timeout_s=run_timeout_s,
     )
     ctx_ref["ctx"] = ctx
     graph = build_verification_graph(ctx)
@@ -233,15 +243,29 @@ async def run_verification_stream(
     status = "FAILED"
     err_msg: Optional[str] = None
     try:
-        final_state = await graph.ainvoke({"run_id": run_id_str})
+        try:
+            final_state = await asyncio.wait_for(
+                graph.ainvoke({"run_id": run_id_str}),
+                timeout=max(1.0, ctx.budget.remaining_s()),
+            )
+        except asyncio.TimeoutError:
+            raise RunTimeoutError(f"核查任务超出总预算 ({ctx.budget.total_s:.0f}s)") from None
         status = "COMPLETED"
     except asyncio.CancelledError:
         status = "CANCELLED"
-        err_msg = "Task cancelled or timed out"
+        err_msg = "用户已中止核查"
+        raise
+    except RunTimeoutError as exc:
+        status = "TIMED_OUT"
+        err_msg = str(exc)[:1000]
+        raise
+    except LLMTimeoutError as exc:
+        status = "FAILED"
+        err_msg = str(exc)[:1000] or "模型响应超时，请重试"
         raise
     except Exception as exc:
         status = "FAILED"
-        err_msg = str(exc)[:1000]
+        err_msg = str(exc)[:1000] or type(exc).__name__
         raise
     finally:
         latency_ms = ctx.now_ms()
@@ -262,6 +286,7 @@ async def run_verification_stream(
             total_latency_ms=latency_ms,
             total_tokens=ctx.total_tokens,
             estimated_cost_cny=ctx.estimated_cost_cny,
+            billed_cost_cny=ctx.billed_cost_cny,
             error_message=err_msg,
             suggested_questions=final_state.get("suggested_questions", []),
         )
@@ -286,6 +311,7 @@ async def run_verification_stream(
         total_latency_ms=ctx.now_ms(),
         total_tokens=ctx.total_tokens,
         estimated_cost_cny=round(ctx.estimated_cost_cny, 6),
+        billed_cost_cny=round(ctx.billed_cost_cny, 6),
         step_count=len(ctx.traces),
         llm_call_count=ctx.llm_call_count,
         summary_counts=summary_counts,
@@ -320,6 +346,7 @@ async def run_verification_sync(
     retriever: Any,
     session_factory: Optional[sessionmaker[Session]] = None,
     inline_contexts: Optional[list[InlineContext]] = None,
+    run_timeout_s: Optional[float] = None,
 ) -> VerificationResult:
     """Direct async entrypoint for offline evaluation scripts and unit tests."""
     return await run_verification_stream(
@@ -329,4 +356,5 @@ async def run_verification_sync(
         retriever=retriever,
         session_factory=session_factory,
         inline_contexts=inline_contexts,
+        run_timeout_s=run_timeout_s,
     )

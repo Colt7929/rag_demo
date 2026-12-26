@@ -225,6 +225,8 @@ def put_llm_cache(
     response_json: dict[str, Any],
     prompt_tokens: int,
     completion_tokens: int,
+    reasoning_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> None:
     if session.get(LLMCache, cache_key) is not None:
         return
@@ -238,6 +240,8 @@ def put_llm_cache(
             response_json=response_json,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cached_tokens=cached_tokens,
         )
     )
 

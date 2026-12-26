@@ -33,7 +33,7 @@ interface InputComposerProps {
   isRunning?: boolean;
   defaultProjectId?: string | null;
   defaultDocIds?: string[] | null;
-  defaultModelPreset?: "balanced" | "single";
+  defaultModelPreset?: string;
   defaultSingleModelId?: string | null;
   defaultPipelineMode?: VerifyStreamRequest["pipeline_mode"];
   onSubmit: (req: VerifyStreamRequest) => void;
@@ -58,7 +58,7 @@ export function InputComposer({
   const [docSearch, setDocSearch] = React.useState("");
   const [activeProject, setActiveProject] = React.useState<string>(defaultProjectId ?? "");
   const [selectedIds, setSelectedIds] = React.useState<string[] | null>(defaultDocIds ?? null);
-  const [modelPreset, setModelPreset] = React.useState<"balanced" | "single">(defaultModelPreset);
+  const [modelPreset, setModelPreset] = React.useState<string>(defaultModelPreset);
   const [singleModelId, setSingleModelId] = React.useState(defaultSingleModelId ?? "");
   const [pipelineMode, setPipelineMode] =
     React.useState<VerifyStreamRequest["pipeline_mode"]>(defaultPipelineMode);
@@ -343,19 +343,28 @@ export function InputComposer({
                   type="button"
                   className="btn-press inline-flex h-7 items-center gap-1 rounded-[6px] border border-[var(--color-border)] bg-[var(--color-subtle)] px-2 text-[var(--color-text-secondary)] hover:text-[var(--color-text)] cursor-pointer"
                 >
-                  模型：{modelPreset === "balanced" ? "balanced" : singleModelId || "single"}
+                  模型：{modelPreset === "single" ? singleModelId || "single" : modelPreset}
                   <ChevronDown className="h-3 w-3" />
                 </button>
               </PopoverTrigger>
-              <PopoverContent className="w-[240px] space-y-2 p-2.5 text-[12px]">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="radio"
-                    checked={modelPreset === "balanced"}
-                    onChange={() => setModelPreset("balanced")}
-                  />
-                  <span>均衡路由（balanced）</span>
-                </label>
+              <PopoverContent className="w-[260px] space-y-2 p-2.5 text-[12px]">
+                {(Object.keys(modelsResp?.presets || { balanced: {} })).map((pname) => {
+                  const presetLabel: Record<string, string> = {
+                    balanced: "均衡路由（balanced）",
+                    fast: "极速关思考（fast）",
+                    reasoning_balanced: "冲突思考（reasoning_balanced）",
+                  };
+                  return (
+                    <label key={pname} className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        checked={modelPreset === pname}
+                        onChange={() => setModelPreset(pname)}
+                      />
+                      <span>{presetLabel[pname] || pname}</span>
+                    </label>
+                  );
+                })}
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="radio"

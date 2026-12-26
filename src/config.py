@@ -5,10 +5,12 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 class Settings(BaseSettings):
@@ -53,12 +55,18 @@ class Settings(BaseSettings):
     model_device: str = Field(default="cuda", alias="MODEL_DEVICE")
     hf_endpoint: str = Field(default="https://hf-mirror.com", alias="HF_ENDPOINT")
 
-    # Concurrency, timeouts & limits
+    # Concurrency, timeouts & limits (4D activity timeout + RunBudget)
     max_upload_bytes: int = 20 * 1024 * 1024
     min_pdf_chars_per_page: int = 50
     llm_concurrency: int = 4
-    llm_timeout_s: float = 30.0
-    run_timeout_s: float = 90.0
+    llm_timeout_s: float = 45.0
+    llm_connect_timeout_s: float = 10.0
+    llm_first_chunk_timeout_s: float = 45.0
+    llm_chunk_idle_timeout_s: float = 30.0
+    llm_call_total_timeout_s: float = 120.0
+    max_retry_delay_s: float = 30.0
+    run_timeout_s: float = 180.0
+    reasoning_run_timeout_s: float = 300.0
     embed_batch_size: int = 16
 
     # CRAG thresholds (dev-set calibrated defaults)
