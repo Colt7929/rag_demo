@@ -123,6 +123,55 @@ def _make_test_app(
 
 
 @pytest.mark.asyncio
+async def test_handoff_prepares_once_and_runs_scoped_case(tmp_path, monkeypatch):
+    from scripts import handoff
+
+    docs, cases = handoff.load_pack()
+    assert len(docs) == 8 and len(cases) == 12
+    assert cases["C01"]["claim"] == cases["C02"]["claim"]
+    assert cases["C08"]["groups"] == [["A", "B"], ["E"]]
+    monkeypatch.setattr(handoff, "OUTPUT", tmp_path / "saved")
+    engine, app, _ = _make_test_app(tmp_path)
+    alias = None
+
+    async def mock_complete(self, role, rendered, schema, **kwargs):
+        nonlocal alias
+        if role == "decomposer":
+            data = DecomposeOutput(units=[AtomicUnit(item_text=cases["C01"]["claim"])])
+        elif role == "verifier":
+            evidence = rendered.messages[-1]["content"]
+            assert "团队版" not in evidence
+            alias = re.search(r"\[(E\d+)\][^\n]*20 MB", evidence)[1]
+            data = VerifierOutput(verdict="SUPPORTED", doc_stances=[
+                RawDocStance(alias=alias, stance="SUPPORTS", applicability="applicable")
+            ])
+        elif role == "synthesizer":
+            data = SynthesizerOutput(
+                answer_markdown=f"单文件上传上限为 20 MB [{alias}]。",
+                referenced_quotes=[ReferencedQuote(alias=alias, quoted_span="单文件上传上限为 20 MB")],
+            )
+        elif role == "faithfulness_auditor":
+            data = FaithfulnessAuditOutput(passed=True)
+        else:
+            raise AssertionError(role)
+        return GatewayResult(data=data, model_id="mock", prompt_tokens=5, completion_tokens=5,
+                             estimated_cost_cny=0, latency_ms=1, cache_hit=False, repaired=False)
+
+    monkeypatch.setattr(_FakeGateway, "complete_json", mock_complete)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        pid = await handoff.resolve_docs(client, docs, True)
+        assert pid == await handoff.resolve_docs(client, docs, True)
+        assert pid == await handoff.resolve_docs(client, docs, False)
+        assert len((await client.get("/api/documents")).json()) == len(docs)
+        await handoff.run_one(client, pid, docs, cases["C01"])
+    saved, = handoff.OUTPUT.glob("C01-*.json")
+    detail = json.loads(saved.read_text(encoding="utf8"))
+    assert detail["selected_doc_ids"] == [docs[k]["doc_id"] for k in ("A", "B")]
+    assert detail["citations"][0]["ev_id"] == docs["B"]["ev_id"]
+    engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_upload_validation_chunks_and_doc_deleted(tmp_path: Path) -> None:
     engine, app, store = _make_test_app(tmp_path)
     transport = httpx.ASGITransport(app=app)

@@ -1,0 +1,74 @@
+{
+  "documents": {
+    "A": {"file":"A-cloud-v1.md","version":"V1"},
+    "B": {"file":"B-cloud-v2.md","version":"V2"},
+    "C": {"file":"C-cloud-notice.md","version":"V2"},
+    "D": {"file":"D-cloud-team.md","version":"V2"},
+    "E": {"file":"E-cloud-changelog.md","version":"V2"},
+    "F": {"file":"F-library-readers.md","version":"2025"},
+    "G": {"file":"G-library-research.md","version":"2025"},
+    "H": {"file":"H-library-notice.md","version":"2025"}
+  },
+  "cases": [
+    {
+      "id": "C01", "scope": ["A","B"], "claim": "霁云 V2 个人版的单文件上传上限为 20 MB。",
+      "expected": "SUPPORTED", "groups": [["B"]],
+      "reason": "旧版不适用，核对 B 的版本与上限。"
+    },
+    {
+      "id": "C02", "scope": ["B","C"], "claim": "霁云 V2 个人版的单文件上传上限为 20 MB。",
+      "expected": "CONFLICTING", "groups": [["B","C"]],
+      "reason": "同一版本与人群，20 MB 和 10 MB 互斥，需引用双方。"
+    },
+    {
+      "id": "C03", "scope": ["A","B"], "claim": "霁云个人版的单文件上传上限从 V1 到 V2 翻了一倍。",
+      "expected": "SUPPORTED", "groups": [["A","B"]],
+      "reason": "需要 10 MB 和 20 MB 两端，核对变化方向。"
+    },
+    {
+      "id": "C04", "scope": ["A","B"], "claim": "霁云 V2 个人版的单文件上传上限为 10 MB。",
+      "expected": "REFUTED", "groups": [["B"]],
+      "reason": "不能用旧版支持新版，B 明确反驳。"
+    },
+    {
+      "id": "C05", "scope": ["B"], "claim": "霁云个人版的单文件上传上限从 V1 到 V2 翻了一倍。",
+      "expected": "INSUFFICIENT", "groups": [],
+      "reason": "只有 V2，缺 V1 或直接变化说明。"
+    },
+    {
+      "id": "C06", "scope": ["A","B"], "claim": "霁云个人版的单文件上传上限为 20 MB。",
+      "expected": "INSUFFICIENT", "groups": [["A","B"]],
+      "reason": "未指定版本，需分版本说明或澄清，不应报冲突。"
+    },
+    {
+      "id": "C07", "scope": ["B","D"], "claim": "霁云 V2 个人版的单文件上传上限为 20 MB。",
+      "expected": "SUPPORTED", "groups": [["B"]],
+      "reason": "团队版 80 MB 不能作为反证。"
+    },
+    {
+      "id": "C08", "scope": ["A","B","D","E","F","G"], "claim": "霁云个人版的单文件上传上限从 V1 到 V2 翻了一倍。",
+      "expected": "SUPPORTED", "groups": [["A","B"],["E"]],
+      "reason": "允许两端原文，或一条直接陈述。存在跨主题干扰。"
+    },
+    {
+      "id": "C09", "scope": ["F","G"], "claim": "南鹭图书馆 2025 年普通读者借期为 60 天。",
+      "expected": "REFUTED", "groups": [["F"]],
+      "reason": "60 天仅适用于研究读者。"
+    },
+    {
+      "id": "C10", "scope": ["F","H"], "claim": "南鹭图书馆 2025 年普通读者借期为 30 天。",
+      "expected": "CONFLICTING", "groups": [["F","H"]],
+      "reason": "相同人群分别为 30 天和 45 天，保留双方。"
+    },
+    {
+      "id": "C11", "scope": ["F","G","H"], "claim": "南鹭图书馆 2025 年普通读者每次最多可借 6 册图书。",
+      "expected": "SUPPORTED", "groups": [["F"],["H"]],
+      "reason": "借期不同不影响借阅数量。两份普通读者规定可替代。"
+    },
+    {
+      "id": "C12", "scope": ["F","G","H"], "claim": "南鹭图书馆 2025 年普通读者逾期一天罚款 1 元。",
+      "expected": "INSUFFICIENT", "groups": [],
+      "reason": "没有罚款金额依据，不得推断不收罚款。"
+    }
+  ]
+}
