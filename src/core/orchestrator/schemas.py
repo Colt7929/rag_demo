@@ -48,6 +48,7 @@ class RewriteOutput(BaseModel):
 class RawDocStance(BaseModel):
     alias: str
     stance: StanceType
+    applicability: Literal["applicable", "excluded", "unknown"] = "unknown"
 
 
 class VerifierOutput(BaseModel):

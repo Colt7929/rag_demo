@@ -45,7 +45,9 @@ async def test_anytime_preserves_best_draft_when_revise_times_out(tmp_path: Path
         async def complete_json(self, role, _prompt, _schema, **_kw):
             nonlocal syn_calls
             if role == "verifier":
-                return _gr(VerifierOutput(rationale="ok", verdict="SUPPORTED"))
+                return _gr(VerifierOutput(rationale="ok", verdict="SUPPORTED", doc_stances=[
+                    {"alias": "E1", "stance": "SUPPORTS", "applicability": "applicable"},
+                ]))
             if role == "synthesizer":
                 syn_calls += 1
                 if syn_calls == 2:

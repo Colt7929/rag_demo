@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from src.core.gateway.model_gateway import GatewayResult
+from src.core.gateway.types import LLMTimeoutError
 from src.core.orchestrator.evidence import comparison_targets, select_evidence
 from src.core.orchestrator.helpers import (
     aggregate_overall_verdict,
@@ -129,6 +130,7 @@ async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
         gateway=gw, retriever=ret,
     )
     assert "verifier" not in gw.calls
+    assert "synthesizer" not in gw.calls and "faithfulness_auditor" not in gw.calls
     assert not res.citations
     assert "query_rewriter" in gw.calls
     assert res.verdicts[0]["verdict"] == "INSUFFICIENT"
@@ -152,7 +154,7 @@ async def test_synthesizer_fabricated_quote_revises_once_then_flags_failed(tmp_p
         if role == "verifier":
             return VerifierOutput(
                 verdict="SUPPORTED",
-                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")],
+                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS", applicability="applicable")],
                 rationale="Matches.",
             )
         if role == "synthesizer":
@@ -274,6 +276,87 @@ async def test_high_score_with_missing_side(policy, seconds, want_second):
         assert tr[1]["prompt_tokens"] == 0
 
 
+@pytest.mark.parametrize("variant,expected_error,passes", [
+    ("conflict", None, True),
+    ("same_doc", "missing_or_inconsistent_sources", False),
+    ("unknown", "unknown_alias", False),
+    ("different_scope", "inapplicable_stance", False),
+    ("no_detail", "missing_conflict_detail", False),
+    ("one_citation", None, False),
+    ("no_citation", None, False),
+])
+async def test_conflict_requires_two_applicable_documents_and_citations(variant, expected_error, passes):
+    inline = [
+        InlineContext("one", "d1", "a", "存储配额为20GB。", section_title="V2 > 个人版"),
+        InlineContext("two", "d1" if variant == "same_doc" else "d2", "b", "存储配额为30GB。"),
+    ]
+
+    def handler(role, rendered, _n):
+        if role == "verifier":
+            assert "V2 > 个人版" in rendered.messages[-1]["content"]
+            return VerifierOutput(
+                verdict="CONFLICTING", conflict_type="numeric_scope",
+                conflict_point=None if variant == "no_detail" else "20GB与30GB",
+                doc_stances=[
+                    RawDocStance(alias="E1", stance="SUPPORTS", applicability="applicable"),
+                    RawDocStance(alias="E9" if variant == "unknown" else "E2", stance="REFUTES",
+                                 applicability="excluded" if variant == "different_scope" else "applicable"),
+                ],
+            )
+        if role == "synthesizer":
+            assert "V2 > 个人版" in rendered.messages[-1]["content"]
+            count = {"no_citation": 0, "one_citation": 1}.get(variant, 2)
+            return SynthesizerOutput(
+                answer_markdown="规定有冲突。" + "".join(["20GB [E1]", "30GB [E2]"][:count]),
+                referenced_quotes=[ReferencedQuote(alias=f"E{i}", quoted_span=ev.content)
+                                   for i, ev in enumerate(inline[:count], 1)],
+            )
+        if role == "faithfulness_auditor":
+            return FaithfulnessAuditOutput(passed=True)
+        raise AssertionError(role)
+
+    gw = FakeGateway(handler)
+    res = await run_verification_sync(
+        VerificationRequest(user_input="个人版存储配额为20GB。", force_mode="claim_verify"),
+        gateway=gw, retriever=None, inline_contexts=inline,
+    )
+    assert res.audit_passed is passes and res.hard_audit_passed is passes
+    assert res.verdicts[0]["execution_error"] == expected_error
+    if expected_error:
+        assert gw.calls == ["verifier"] and not res.citations
+        assert res.overall_verdict == "INSUFFICIENT" and "未完成" in res.final_answer
+        assert res.traces[-1]["payload_json"]["execution_error"] == expected_error
+    else:
+        assert res.overall_verdict == "CONFLICTING"
+        assert res.revision_count == int(not passes)
+
+
+async def test_partial_timeout_is_flagged_and_does_not_leak_evidence():
+    def handler(role, rendered, count):
+        if role == "decomposer":
+            return DecomposeOutput(units=[AtomicUnit(item_text="甲"), AtomicUnit(item_text="乙")])
+        if role == "verifier":
+            if count == 1:
+                raise LLMTimeoutError("测试", stage="first_chunk")
+            return VerifierOutput(verdict="INSUFFICIENT")
+        if role == "synthesizer":
+            assert "超时来源" not in str(rendered.messages)
+            assert "核查未完成" in str(rendered.messages)
+            return SynthesizerOutput(answer_markdown="甲核查未完成，乙缺少证据。")
+        if role == "faithfulness_auditor":
+            return FaithfulnessAuditOutput(passed=True)
+        raise AssertionError(role)
+
+    hits = [_hit(1, "A", "V1", "超时来源")]
+    res = await run_verification_sync(
+        VerificationRequest(user_input="甲和乙", force_mode="claim_verify"),
+        gateway=FakeGateway(handler), retriever=FakeRetriever(RetrievalResult(hits, hits, 0.95, 1)),
+    )
+    assert not res.audit_passed and len(res.verdicts) == 2
+    assert [v.get("execution_error") for v in res.verdicts] == ["LLMTimeoutError", None]
+    assert any(t["node_name"] == "unit_error" for t in res.traces)
+
+
 def test_hard_audit_overlap_threshold() -> None:
     alias_map = {"E1": {"ev_id": "D1_P001_S001", "doc_id": "d1", "doc_name": "a.md",
                         "content": "本科生毕业要求总学分为160学分，实践学分不少于32学分。"}}
@@ -284,6 +367,11 @@ def test_hard_audit_overlap_threshold() -> None:
         alias_map,
     )
     assert ok is True and issues == []
+
+    # Changing a negation, stitching spans or leaving the quote detached must fail.
+    for quote in ("实践学分不多于32学分", "毕业要求总学分...不少于32学分"):
+        assert not hard_audit_quotes("结论 [E1]", [ReferencedQuote(alias="E1", quoted_span=quote)], alias_map)[0]
+    assert not hard_audit_quotes("结论", [ReferencedQuote(alias="E1", quoted_span="总学分为160学分")], alias_map)[0]
 
     # Scattered char match must not pass ("总学分16" + "5" from "35")
     scattered = {"E1": {"ev_id": "D1", "doc_id": "d1", "doc_name": "a.md",
@@ -473,11 +561,9 @@ async def test_cove_history_and_symbol_isolation_and_mode_gated_suggestions() ->
             return DecomposeOutput(units=[AtomicUnit(item_text="2023级修业年限是多少？", item_type="question")])
         if role == "verifier":
             return VerifierOutput(
-                verdict="CONFLICTING",
-                conflict_type="temporal_version",
-                conflict_point="2023版4年与2025版5年不一致",
-                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")],
-                rationale="版本差异。",
+                verdict="SUPPORTED",
+                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS", applicability="applicable")],
+                rationale="2023版适用。",
             )
         if role == "synthesizer":
             return SynthesizerOutput(

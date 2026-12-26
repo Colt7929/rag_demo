@@ -125,10 +125,9 @@ def hard_audit_quotes(
     referenced_quotes: list[ReferencedQuote],
     alias_map: dict[str, dict[str, Any]],
     *,
-    min_overlap: float = 0.85,
     min_quote_len: int = 2,
 ) -> tuple[bool, list[str], dict[str, bool]]:
-    """Verify inline aliases exist and referenced quotes match PG ground truth."""
+    """Verify aliases and require a continuous normalized excerpt from the source."""
     issues: list[str] = []
     alias_ok: dict[str, bool] = {}
 
@@ -154,9 +153,11 @@ def hard_audit_quotes(
             issues.append(f"别名 [{a}] 的摘录过短（有效字符数 < {min_quote_len}），不足以支撑引用核验")
             alias_ok[a] = False
             continue
-        score = quote_overlap_score(rq.quoted_span, source)
-        if score < min_overlap:
-            issues.append(f"别名 [{a}] 的摘录与原文重合度仅 {score:.2f} (< {min_overlap:.2f})")
+        if a not in inline_aliases:
+            issues.append(f"别名 [{a}] 仅在摘录列表中，正文未引用")
+            alias_ok[a] = False
+        elif norm_quote not in normalize_for_match(source):
+            issues.append(f"别名 [{a}] 的摘录不是原文连续片段")
             alias_ok[a] = False
         elif not _numbers_consistent(rq.quoted_span, source):
             issues.append(f"别名 [{a}] 的摘录包含原文中不存在的数字，疑似篡改")
@@ -216,7 +217,7 @@ VERDICT_ZH_LABELS: dict[str, str] = {
     "SUPPORTED": "证据支持",
     "REFUTED": "证据反驳",
     "CONFLICTING": "多文档冲突",
-    "INSUFFICIENT": "文档未提及",
+    "INSUFFICIENT": "证据不足",
 }
 CONFLICT_TYPE_ZH_LABELS: dict[str, str] = {
     "temporal_version": "版本时效差异",
@@ -302,7 +303,7 @@ def format_verdicts_for_prompt(verdicts: list[dict[str, Any]]) -> list[dict[str,
             {
                 "label": f"子项 {idx}",
                 "item_text": str(v.get("item_text", "") or ""),
-                "verdict_label": VERDICT_ZH_LABELS.get(v_code, "文档未提及"),
+                "verdict_label": "核查未完成" if v.get("execution_error") else VERDICT_ZH_LABELS.get(v_code, "证据不足"),
                 "conflict_type_label": CONFLICT_TYPE_ZH_LABELS.get(ct_code, ""),
                 "conflict_point": str(v.get("conflict_point") or ""),
                 "rationale": str(v.get("rationale") or ""),

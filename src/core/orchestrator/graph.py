@@ -13,6 +13,7 @@ from langgraph.graph import END, StateGraph
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway
 from src.core.gateway.types import LLMTimeoutError
+from src.core.orchestrator.decision import citation_issues, decision_error
 from src.core.orchestrator.evidence import comparison_targets, select_evidence, targeted_query
 from src.core.orchestrator.helpers import (
     CHITCHAT_SUGGESTIONS,
@@ -487,6 +488,7 @@ def build_verification_graph(ctx: RunContext):
                     "doc_version": meta.get("doc_version"),
                     "effective_date": meta.get("effective_date"),
                     "stance": rs.stance,
+                    "applicability": rs.applicability,
                     "ev_id": meta["ev_id"],
                     "cite_index": None,
                     "section_title": meta.get("section_title"),
@@ -563,7 +565,8 @@ def build_verification_graph(ctx: RunContext):
                 "doc_name": items[0]["doc_name"],
                 "doc_version": items[0].get("doc_version"),
                 "effective_date": items[0].get("effective_date"),
-                "items": [{"alias": x["alias"], "content": x["content"]} for x in items],
+                "items": [{"alias": x["alias"], "content": x["content"],
+                           "section_title": x.get("section_title")} for x in items],
             }
             for items in grouped.values()
         ]
@@ -577,9 +580,19 @@ def build_verification_graph(ctx: RunContext):
         )
         v_res = await ctx.complete_json("verifier", v_prompt, VerifierOutput)
         ctx.record_llm(v_res)
+        error = decision_error(v_res.data, unit["item_type"], local_alias_map)
+        decision = v_res.data if not error else VerifierOutput(
+            verdict="INSUFFICIENT", rationale="核查未完成，模型返回的证据与裁决不一致。",
+        )
         ctx.add_trace(
             "verifier", started_offset_ms=v_started, sub_item_id=item_id,
-            payload={"verdict": v_res.data.verdict, "conflict_type": v_res.data.conflict_type},
+            payload={"verdict": decision.verdict, "proposed": v_res.data.verdict,
+                     "conflict_type": decision.conflict_type, "execution_error": error,
+                     "stances": [
+                         {"ev_id": local_alias_map.get(normalize_alias(s.alias), {}).get("ev_id"),
+                          "applicability": s.applicability, "stance": s.stance}
+                         for s in v_res.data.doc_stances
+                     ]},
             prompt_tokens=v_res.prompt_tokens, completion_tokens=v_res.completion_tokens,
             reasoning_tokens=getattr(v_res, "reasoning_tokens", 0),
             retry_count=getattr(v_res, "retry_count", 0),
@@ -587,10 +600,10 @@ def build_verification_graph(ctx: RunContext):
         verdict = {
             "item_id": item_id, "seq_no": unit["seq_no"],
             "item_text": unit["item_text"], "item_type": unit["item_type"],
-            "verdict": v_res.data.verdict, "conflict_type": v_res.data.conflict_type,
-            "conflict_point": v_res.data.conflict_point,
-            "doc_stances": _build_doc_stances(v_res.data.doc_stances, local_alias_map),
-            "rationale": v_res.data.rationale,
+            "verdict": decision.verdict, "conflict_type": decision.conflict_type,
+            "conflict_point": decision.conflict_point,
+            "doc_stances": _build_doc_stances(decision.doc_stances, local_alias_map),
+            "rationale": decision.rationale, "execution_error": error,
         }
         dur = max(0, ctx.now_ms() - unit_t0)
         await ctx.emit("unit_verified", {**verdict, "duration_ms": dur})
@@ -601,22 +614,34 @@ def build_verification_graph(ctx: RunContext):
 
     async def node_retrieve_and_verify(state: GraphState) -> GraphState:
         units = state.get("units", [])
+        timeouts: list[Exception] = []
 
         async def _safe_unit(u: dict[str, Any]):
+            start = ctx.now_ms()
             try:
                 return await _verify_single_unit(u)
             except (LLMTimeoutError, RunTimeoutError) as exc:
+                timeouts.append(exc)
+                ctx.add_trace(
+                    "unit_error", started_offset_ms=start, sub_item_id=u["item_id"],
+                    payload={"execution_error": type(exc).__name__},
+                )
+                if len(units) == 1:
+                    raise
                 verdict = {
                     "item_id": u["item_id"], "seq_no": u["seq_no"],
                     "item_text": u["item_text"], "item_type": u["item_type"],
                     "verdict": "INSUFFICIENT", "conflict_type": None,
                     "conflict_point": None, "doc_stances": [],
-                    "rationale": f"该子项核查超时，已降级保留其他子项结果：{exc}",
+                    "execution_error": type(exc).__name__,
+                    "rationale": "该子项核查超时，未完成核查。",
                 }
-                await ctx.emit("unit_verified", {**verdict, "duration_ms": 0})
+                await ctx.emit("unit_verified", {**verdict, "duration_ms": ctx.now_ms() - start})
                 return verdict, None
 
         results = await asyncio.gather(*(_safe_unit(u) for u in units))
+        if timeouts and len(timeouts) == len(units):
+            raise timeouts[0]
         verdicts: list[dict[str, Any]] = []
         for v, ab in results:
             verdicts.append(v)
@@ -648,6 +673,22 @@ def build_verification_graph(ctx: RunContext):
                 "suggested_questions": suggestions,
             }
 
+        incomplete = [v for v in verdicts if v.get("execution_error")]
+        if incomplete and len(incomplete) == len(verdicts):
+            return {
+                "final_answer": incomplete[0]["rationale"] + "请重试。",
+                "citations": [], "verdicts": verdicts, "overall_verdict": "INSUFFICIENT",
+                "audit_passed": False, "hard_audit_passed": False, "revision_count": 0,
+                "suggested_questions": [],
+            }
+        if ctx.cfg.double_audit and not ctx.alias_map and overall == "INSUFFICIENT":
+            # No evidence survived retrieval. There is no factual answer to generate.
+            return {
+                "final_answer": "未检索到足以核查的证据，请补充材料或检查文档范围。",
+                "citations": [], "verdicts": verdicts, "overall_verdict": overall,
+                "audit_passed": not incomplete, "hard_audit_passed": True, "revision_count": 0,
+                "suggested_questions": [],
+            }
         if not ctx.cfg.double_audit:
             if ablation_outputs:
                 raw_md = "\n\n".join(a.answer_markdown for a in ablation_outputs)
@@ -665,17 +706,22 @@ def build_verification_graph(ctx: RunContext):
                     st["cite_index"] = ev_to_cite.get(st["ev_id"])
             return {
                 "final_answer": final_md, "citations": citations, "verdicts": verdicts,
-                "overall_verdict": overall, "audit_passed": hard_ok,
+                "overall_verdict": overall, "audit_passed": hard_ok and not incomplete,
                 "hard_audit_passed": hard_ok, "revision_count": 0,
                 "suggested_questions": [],
             }
 
-        evidence_items = [
-            {"alias": a, "doc_name": m["doc_name"], "doc_version": m.get("doc_version"),
-             "effective_date": m.get("effective_date"), "content": m["content"]}
-            for a, m in ctx.alias_map.items()
-        ]
+        # Do not expose rejected or timed-out units' evidence to the final answer.
+        usable = {s["ev_id"] for v in verdicts for s in v["doc_stances"]
+                  if s["applicability"] != "excluded"}
+        sources = {a: m for a, m in ctx.alias_map.items() if m["ev_id"] in usable}
+        evidence_items = [{"alias": a, **m} for a, m in sources.items()]
         prompt_verdicts = format_verdicts_for_prompt(verdicts)
+        for v, prompt_v in zip(verdicts, prompt_verdicts):
+            prompt_v["aliases"] = [
+                ctx.ev_to_alias[s["ev_id"]] for s in v["doc_stances"]
+                if s["applicability"] != "excluded"
+            ]
         revision_count = 0
         revision_feedback: Optional[str] = None
         hard_ok = False
@@ -698,6 +744,7 @@ def build_verification_graph(ctx: RunContext):
                 {
                     "user_input": ctx.req.user_input,
                     "revision_feedback": revision_feedback,
+                    "suggestions_enabled": _suggestions_enabled(),
                     "verdicts": prompt_verdicts,
                     "evidence_items": evidence_items,
                 },
@@ -730,9 +777,12 @@ def build_verification_graph(ctx: RunContext):
                 "audit_status",
                 {"stage": "hard_auditing", "revision_no": attempt, "note": ""},
             )
-            hard_ok, hard_issues, alias_ok = hard_audit_quotes(
-                cleaned_md, syn_out.referenced_quotes, ctx.alias_map
+            _, hard_issues, alias_ok = hard_audit_quotes(
+                cleaned_md, syn_out.referenced_quotes, sources
             )
+            cited = {sources[a]["ev_id"] for a, valid in alias_ok.items() if valid}
+            hard_issues.extend(citation_issues(verdicts, cited))
+            hard_ok = not hard_issues
 
             await ctx.emit(
                 "audit_status",
@@ -747,13 +797,25 @@ def build_verification_graph(ctx: RunContext):
                     "answer_markdown": cleaned_md,
                 },
             )
-            f_res = await ctx.complete_json(
-                "faithfulness_auditor", f_prompt, FaithfulnessAuditOutput
-            )
+            try:
+                f_res = await ctx.complete_json(
+                    "faithfulness_auditor", f_prompt, FaithfulnessAuditOutput
+                )
+            except (LLMTimeoutError, RunTimeoutError) as exc:
+                if best_draft is None:
+                    raise
+                syn_out, cleaned_md, hard_ok, alias_ok = best_draft
+                audit_ok = False
+                ctx.add_trace(
+                    "faithfulness_auditor", started_offset_ms=f_t0,
+                    payload={"revision_no": attempt, "execution_error": type(exc).__name__},
+                )
+                break
             ctx.record_llm(f_res)
             ctx.add_trace(
                 "faithfulness_auditor", started_offset_ms=f_t0,
-                payload={"passed": f_res.data.passed, "hard_ok": hard_ok, "revision_no": attempt},
+                payload={"passed": f_res.data.passed, "hard_ok": hard_ok, "revision_no": attempt,
+                         "hard_issues": hard_issues},
                 prompt_tokens=f_res.prompt_tokens, completion_tokens=f_res.completion_tokens,
                 reasoning_tokens=getattr(f_res, "reasoning_tokens", 0),
                 retry_count=getattr(f_res, "retry_count", 0),
@@ -772,7 +834,7 @@ def build_verification_graph(ctx: RunContext):
             revision_count = 1
             revision_feedback = "；".join(all_issues) or "请严格忠实原文并修复引用。"
 
-        final_md, citations, ev_to_cite = canonicalize_citations(cleaned_md, ctx.alias_map, alias_ok)
+        final_md, citations, ev_to_cite = canonicalize_citations(cleaned_md, sources, alias_ok)
         suggestions = (
             sanitize_suggested_questions(syn_out.suggested_questions, max_items=3)
             if (_suggestions_enabled() and syn_out is not None)
@@ -783,7 +845,7 @@ def build_verification_graph(ctx: RunContext):
                 st["cite_index"] = ev_to_cite.get(st["ev_id"])
         return {
             "final_answer": final_md, "citations": citations, "verdicts": verdicts,
-            "overall_verdict": overall, "audit_passed": audit_ok,
+            "overall_verdict": overall, "audit_passed": audit_ok and not incomplete,
             "hard_audit_passed": hard_ok, "revision_count": revision_count,
             "suggested_questions": suggestions,
         }

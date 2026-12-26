@@ -140,6 +140,7 @@ class DocStanceItem(BaseModel):
     doc_version: Optional[str] = None
     effective_date: Optional[str] = None
     stance: Literal["SUPPORTS", "REFUTES", "NEUTRAL"]
+    applicability: Optional[Literal["applicable", "excluded", "unknown"]] = None
     ev_id: str
     cite_index: Optional[int] = None
     section_title: Optional[str] = None
@@ -158,6 +159,7 @@ class VerdictDetailItem(BaseModel):
     conflict_point: Optional[str] = None
     doc_stances: list[DocStanceItem] = Field(default_factory=list)
     rationale: str = ""
+    execution_error: Optional[str] = None
 
 
 class TraceDetailItem(BaseModel):

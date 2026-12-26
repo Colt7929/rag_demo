@@ -497,6 +497,10 @@ def _build_run_detail_response(
         {**c, "doc_deleted": str(c.get("doc_id", "")) not in ready_ids}
         for c in (run.citations_snapshot_json or [])
     ]
+    unit_errors = {
+        t.sub_item_id: t.payload_json["execution_error"]
+        for t in traces if t.sub_item_id and (t.payload_json or {}).get("execution_error")
+    }
     verdict_items = [
         {
             "item_id": v.item_id, "seq_no": v.seq_no, "item_text": v.item_text,
@@ -506,7 +510,7 @@ def _build_run_detail_response(
                 {**st, "doc_deleted": str(st.get("doc_id", "")) not in ready_ids}
                 for st in (v.doc_stances_json or [])
             ],
-            "rationale": v.rationale,
+            "rationale": v.rationale, "execution_error": unit_errors.get(v.item_id),
         }
         for v in verdicts
     ]
@@ -985,7 +989,7 @@ def _register_system_and_static_routes(app: FastAPI, state: AppState) -> None:
 
         dist_root = dist_dir.resolve()
 
-        @app.get("/{full_path:path}")
+        @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str):
             if full_path.startswith("api/"):
                 return _json_error(404, "NOT_FOUND", "API 路径不存在。")

@@ -887,43 +887,6 @@
           }
         }
       }
-    },
-    "/{full_path}": {
-      "get": {
-        "summary": "Spa Fallback",
-        "operationId": "spa_fallback__full_path__get",
-        "parameters": [
-          {
-            "name": "full_path",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Full Path"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
     }
   },
   "components": {
@@ -1201,6 +1164,22 @@
               "NEUTRAL"
             ],
             "title": "Stance"
+          },
+          "applicability": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "applicable",
+                  "excluded",
+                  "unknown"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applicability"
           },
           "ev_id": {
             "type": "string",
@@ -2396,6 +2375,17 @@
             "type": "string",
             "title": "Rationale",
             "default": ""
+          },
+          "execution_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Error"
           }
         },
         "type": "object",

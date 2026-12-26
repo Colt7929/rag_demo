@@ -78,7 +78,7 @@ class _FakeGateway:
         elif role == "verifier":
             data = VerifierOutput(
                 verdict="SUPPORTED",
-                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")],
+                doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS", applicability="applicable")],
                 rationale="ok",
             )
         elif role == "synthesizer":
@@ -204,6 +204,8 @@ async def test_upload_validation_chunks_and_doc_deleted(tmp_path: Path) -> None:
         assert detail["project_id"] is None
         assert detail["suggested_questions"] == []
         assert detail["citations"][0]["doc_deleted"] is False
+        assert detail["verdicts"][0]["doc_stances"][0]["applicability"] == "applicable"
+        assert detail["verdicts"][0]["execution_error"] is None
         ev_id = detail["citations"][0]["ev_id"]
 
         # Context works before delete
@@ -543,7 +545,8 @@ async def test_two_turn_sse_history_and_suggested_questions(tmp_path: Path) -> N
                 data = DecomposeOutput(units=[AtomicUnit(item_text="总学分160学分。", item_type="claim")])
             elif role == "verifier":
                 data = VerifierOutput(
-                    verdict="SUPPORTED", doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS")], rationale="ok"
+                    verdict="SUPPORTED", rationale="ok",
+                    doc_stances=[RawDocStance(alias="E1", stance="SUPPORTS", applicability="applicable")],
                 )
             elif role == "synthesizer":
                 data = SynthesizerOutput(
