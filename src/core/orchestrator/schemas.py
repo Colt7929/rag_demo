@@ -27,6 +27,7 @@ class IntentOutput(BaseModel):
 class AtomicUnit(BaseModel):
     item_text: str
     item_type: Literal["question", "claim"] = "claim"
+    comparison_targets: list[str] = Field(default_factory=list)
 
 
 class SkippedSentence(BaseModel):
@@ -112,6 +113,8 @@ class VerificationRequest:
     session_id: Optional[str] = None
     conversation_history: Optional[str] = None
     has_ready_docs: Optional[bool] = None
+    # Offline ablation only. Keep the HTTP surface and other pipeline modes unchanged.
+    evidence_policy: Literal["original", "reselect", "targeted"] = "targeted"
 
 
 @dataclass

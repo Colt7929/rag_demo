@@ -94,7 +94,7 @@ def test_all_prompt_templates_render_and_cove_isolation() -> None:
     )
     for p in (p1, p2, p3, p4, p5, p6):
         assert p.version and len(p.messages) >= 2
-    assert (p1.version, p2.version, p5.version, p6.version) == ("2.0", "2.0", "2.1", "2.2")
+    assert (p1.version, p2.version, p5.version, p6.version) == ("2.0", "2.1", "2.1", "2.2")
     assert "历史已核查命题" not in p1.messages[-1]["content"]
     assert "历史已核查命题" not in p2.messages[-1]["content"]
     for p in (p5, p6):

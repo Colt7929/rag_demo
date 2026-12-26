@@ -13,6 +13,7 @@ from langgraph.graph import END, StateGraph
 from src.config import get_settings
 from src.core.gateway.model_gateway import ModelGateway
 from src.core.gateway.types import LLMTimeoutError
+from src.core.orchestrator.evidence import comparison_targets, select_evidence, targeted_query
 from src.core.orchestrator.helpers import (
     CHITCHAT_SUGGESTIONS,
     EMPTY_SCOPE_SUGGESTIONS,
@@ -52,7 +53,6 @@ class GraphState(TypedDict, total=False):
     units: list[dict[str, Any]]
     skipped_sentences: list[dict[str, Any]]
     verdicts: list[dict[str, Any]]
-    alias_ev_ids: dict[str, str]
     final_answer: str
     citations: list[dict[str, Any]]
     overall_verdict: str
@@ -246,6 +246,11 @@ def build_verification_graph(ctx: RunContext):
     def _suggestions_enabled() -> bool:
         return ctx.req.pipeline_mode == "full" and ctx.req.session_id is not None
 
+    known_empty = (
+        ctx.inline_contexts is None and ctx.cfg.retrieval_mode is not None
+        and (ctx.req.selected_doc_ids == [] or ctx.req.has_ready_docs is False)
+    )
+
     async def node_intent_router(state: GraphState) -> GraphState:
         started = ctx.now_ms()
         if ctx.req.force_mode:
@@ -257,6 +262,9 @@ def build_verification_graph(ctx: RunContext):
                 intent, method = "CHITCHAT", "rule"
                 reply = "你好！我可以帮你多文档核查事实陈述或解答需溯源的问题。请直接输入要核查的内容。"
                 p_tok, c_tok, r_tok, retries = 0, 0, 0, 0
+            elif known_empty:
+                intent = "QUESTION_VERIFY" if ctx.req.user_input.endswith(("?", "？")) else "CLAIM_VERIFY"
+                method, reply, p_tok, c_tok, r_tok, retries = "rule", "", 0, 0, 0, 0
             else:
                 ir_vars: dict[str, Any] = {"user_input": ctx.req.user_input}
                 if ctx.req.conversation_history:
@@ -305,7 +313,7 @@ def build_verification_graph(ctx: RunContext):
         started = ctx.now_ms()
         intent = state["routed_intent"]
         item_type = "question" if intent == "QUESTION_VERIFY" else "claim"
-        if not ctx.cfg.decompose_and_crag or ctx.inline_contexts is not None:
+        if known_empty or not ctx.cfg.decompose_and_crag or ctx.inline_contexts is not None:
             units = [{
                 "item_id": f"{ctx.run_id}_I01",
                 "seq_no": 1,
@@ -338,6 +346,7 @@ def build_verification_graph(ctx: RunContext):
                         "seq_no": idx,
                         "item_text": u.item_text,
                         "item_type": u.item_type,
+                        "comparison_targets": comparison_targets(u.item_text, u.comparison_targets),
                     }
                     for idx, u in enumerate(raw_units, start=1)
                 ]
@@ -357,10 +366,13 @@ def build_verification_graph(ctx: RunContext):
         """Run round-1 retrieval + optional CRAG 3-zone rewrite & round-2 merge."""
         item_id = unit["item_id"]
         query = unit["item_text"]
-        if ctx.inline_contexts is not None:
-            return [_inline_to_dict(ic) for ic in ctx.inline_contexts], False
         if ctx.cfg.retrieval_mode is None:
             return [], False
+        if ctx.inline_contexts is not None:
+            return [_inline_to_dict(ic) for ic in ctx.inline_contexts], False
+        if known_empty:
+            ctx.empty_scope_units.add(item_id)
+            return [], True
 
         started = ctx.now_ms()
         await ctx.emit(
@@ -375,36 +387,51 @@ def build_verification_graph(ctx: RunContext):
             mode=ctx.cfg.retrieval_mode,
             per_doc_quota=ctx.cfg.per_doc_quota,
         )
-        ctx.add_trace(
-            "retriever_r1", started_offset_ms=started, sub_item_id=item_id, round_no=1,
-            rerank_top_score=round(r1.top_score, 4),
-            top_candidates=[c.to_trace_dict() for c in r1.trace_candidates[:8]],
-            payload={"available_doc_count": r1.available_doc_count},
-        )
-        if r1.available_doc_count == 0 and not r1.candidates:
-            ctx.empty_scope_units.add(item_id)
-            return [], True
-        if not ctx.cfg.decompose_and_crag:
-            return [_cand_to_dict(c) for c in r1.candidates], False
-
-        need_r2 = False
+        policy = ctx.req.evidence_policy if ctx.cfg.mode == "full" else "original"
+        targets = unit.get("comparison_targets", [])
+        info = {}
+        if policy != "original":
+            r1, info = select_evidence(r1, targets, quota=ctx.cfg.per_doc_quota)
+        missing = info.get("missing_targets", [])
+        empty = r1.available_doc_count == 0 and not r1.candidates
+        trigger = None
         gap_note = ""
-        if r1.top_score < ctx.low_conf:
-            need_r2 = True
+        if empty or not ctx.cfg.decompose_and_crag:
+            pass
+        elif policy == "targeted" and missing:
+            trigger = "missing_target"
+        elif r1.top_score < ctx.low_conf:
+            trigger = "low_score"
             gap_note = f"首轮最高重排分 {r1.top_score:.2f} 低于低阈值 {ctx.low_conf:.2f}"
         elif r1.top_score < ctx.high_conf:
             cov = entity_coverage_ratio(query, [c.content for c in r1.candidates[:3]])
             if cov < ctx.entity_cov_min:
-                need_r2 = True
+                trigger = "low_entity_coverage"
                 gap_note = f"灰区得分 {r1.top_score:.2f} 且前3证据核心实体覆盖率仅 {cov:.2f}"
-        if not need_r2 or not ctx.budget.can_afford(35.0):
+        skip = bool(trigger and not ctx.budget.can_afford(35.0))
+        ctx.add_trace(
+            "retriever_r1", started_offset_ms=started, sub_item_id=item_id, round_no=1,
+            rerank_top_score=round(r1.top_score, 4),
+            top_candidates=[c.to_trace_dict() for c in r1.trace_candidates[:8]],
+            payload={**info, "policy": policy, "available_doc_count": r1.available_doc_count,
+                     "trigger": trigger, "budget_skipped": skip,
+                     "selected_ev_ids": [c.ev_id for c in r1.candidates]},
+        )
+        if empty:
+            ctx.empty_scope_units.add(item_id)
+            return [], True
+        if not trigger or skip:
             return [_cand_to_dict(c) for c in r1.candidates], False
 
         rw_started = ctx.now_ms()
-        rw_prompt = render_prompt("query_rewriter", {"item_text": query, "gap_note": gap_note})
-        rw_res = await ctx.complete_json("query_rewriter", rw_prompt, RewriteOutput)
-        ctx.record_llm(rw_res)
-        rewritten = rw_res.data.rewritten_query
+        rw_res = None
+        if trigger == "missing_target":
+            rewritten = targeted_query(query, targets, missing)
+        else:
+            rw_prompt = render_prompt("query_rewriter", {"item_text": query, "gap_note": gap_note})
+            rw_res = await ctx.complete_json("query_rewriter", rw_prompt, RewriteOutput)
+            ctx.record_llm(rw_res)
+            rewritten = rw_res.data.rewritten_query
         await ctx.emit(
             "unit_status",
             {"item_id": item_id, "stage": "rewriting_r2", "original_query": query,
@@ -417,17 +444,26 @@ def build_verification_graph(ctx: RunContext):
             mode=ctx.cfg.retrieval_mode,
             per_doc_quota=ctx.cfg.per_doc_quota,
         )
+        if policy != "original":
+            r2, _ = select_evidence(r2, targets, quota=ctx.cfg.per_doc_quota)
         merged = await ctx.retriever.rerank_merged(
             query,
             list(r1.candidates) + list(r2.candidates),
             top_k=5,
             per_doc_quota=ctx.cfg.per_doc_quota,
         )
+        merge_info = {}
+        if policy != "original":
+            merged.available_doc_count = r1.available_doc_count
+            merged, merge_info = select_evidence(merged, targets, quota=ctx.cfg.per_doc_quota)
         ctx.add_trace(
             "retriever_r2", started_offset_ms=rw_started, sub_item_id=item_id, round_no=2,
             rerank_top_score=round(merged.top_score, 4), rewritten_query=rewritten,
             top_candidates=[c.to_trace_dict() for c in merged.trace_candidates[:8]],
-            prompt_tokens=rw_res.prompt_tokens, completion_tokens=rw_res.completion_tokens,
+            payload={**merge_info, "trigger": trigger, "r2_ev_ids": [c.ev_id for c in r2.candidates],
+                     "selected_ev_ids": [c.ev_id for c in merged.candidates]},
+            prompt_tokens=getattr(rw_res, "prompt_tokens", 0),
+            completion_tokens=getattr(rw_res, "completion_tokens", 0),
             reasoning_tokens=getattr(rw_res, "reasoning_tokens", 0),
             retry_count=getattr(rw_res, "retry_count", 0),
         )
@@ -465,11 +501,6 @@ def build_verification_graph(ctx: RunContext):
         item_id = unit["item_id"]
         unit_t0 = ctx.now_ms()
         ev_dicts, short_circuit = await _retrieve_with_crag(unit)
-        local_alias_map: dict[str, dict[str, Any]] = {}
-        for ed in ev_dicts:
-            alias = ctx.register_evidence(ed)
-            local_alias_map[alias] = ed
-
         if short_circuit:
             is_empty = item_id in ctx.empty_scope_units
             rationale = (
@@ -488,6 +519,7 @@ def build_verification_graph(ctx: RunContext):
             await ctx.emit("unit_verified", {**verdict, "duration_ms": dur})
             return verdict, None
 
+        local_alias_map = {ctx.register_evidence(ed): ed for ed in ev_dicts}
         v_started = ctx.now_ms()
         await ctx.emit(
             "unit_status",
@@ -591,8 +623,7 @@ def build_verification_graph(ctx: RunContext):
             if ab is not None:
                 ablation_outputs.append(ab)
         verdicts.sort(key=lambda x: x["seq_no"])
-        alias_ev_ids = {a: m["ev_id"] for a, m in ctx.alias_map.items()}
-        return {"verdicts": verdicts, "alias_ev_ids": alias_ev_ids}
+        return {"verdicts": verdicts}
 
     async def node_synthesizer_audit(state: GraphState) -> GraphState:
         verdicts = state.get("verdicts", [])

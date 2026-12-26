@@ -257,6 +257,17 @@ async def test_explicit_cancel_and_system_endpoints(tmp_path: Path) -> None:
         assert health_resp.status_code == 200
         assert health_resp.json()["pg"] == "ok"
 
+        # A known empty collection never enters the model call we intend to cancel.
+        uploaded = await client.post(
+            "/api/documents/upload",
+            files={"file": ("cancel.txt", ("用于取消测试的文档。" * 10).encode(), "text/plain")},
+        )
+        assert uploaded.status_code == 202
+        for _ in range(50):
+            if (await client.get("/api/documents")).json()[0]["status"] == "READY":
+                break
+            await asyncio.sleep(0.05)
+
         async def _consume_stream() -> list[str]:
             lines: list[str] = []
             async with client.stream(
@@ -394,15 +405,23 @@ async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
             return first_env
 
         # Turn 1 scoped to EMPTY project -> selected_doc_ids MUST be [], NOT None!
-        t1_task = asyncio.create_task(
-            _run_sse({"user_input": "空项目核查？", "project_id": empty_pid})
+        t1_meta = await asyncio.wait_for(
+            _run_sse({"user_input": "空项目核查？", "project_id": empty_pid}), timeout=5.0
         )
-        await asyncio.wait_for(started.wait(), timeout=5.0)
+        assert not started.is_set()
         sessions = (await client.get(f"/api/sessions?project_id={empty_pid}")).json()
         assert len(sessions) == 1 and sessions[0]["turn_count"] == 1
         sid = sessions[0]["session_id"]
 
-        # Concurrent request on same session -> 409 SESSION_BUSY
+        assert t1_meta["session_id"] == sid and t1_meta["turn_index"] == 1
+        d1 = (await client.get(f"/api/runs/{t1_meta['run_id']}")).json()
+        assert d1["selected_doc_ids"] == []
+        assert d1["project_id"] == empty_pid
+
+        # Block a non-empty, explicitly scoped turn to test concurrent requests.
+        scoped = {"session_id": sid, "selected_doc_ids": [other_did]}
+        t2_task = asyncio.create_task(_run_sse({"user_input": "追问", **scoped}))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         r_busy = await client.post(
             "/api/verify/stream",
             json={"user_input": "并发追问", "session_id": sid},
@@ -411,16 +430,7 @@ async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
         assert r_busy.json()["error_code"] == "SESSION_BUSY"
 
         gate.set()
-        t1_meta = await asyncio.wait_for(t1_task, timeout=5.0)
-        assert t1_meta["session_id"] == sid and t1_meta["turn_index"] == 1
-        d1 = (await client.get(f"/api/runs/{t1_meta['run_id']}")).json()
-        assert d1["selected_doc_ids"] == []
-        assert d1["project_id"] == empty_pid
-
-        # Turn 2 with explicit selected_doc_ids overrides project scope
-        t2_meta = await _run_sse(
-            {"user_input": "追问", "session_id": sid, "selected_doc_ids": [other_did]}
-        )
+        t2_meta = await asyncio.wait_for(t2_task, timeout=5.0)
         assert t2_meta["turn_index"] == 2
         d2 = (await client.get(f"/api/runs/{t2_meta['run_id']}")).json()
         assert d2["selected_doc_ids"] == [other_did]
@@ -439,7 +449,7 @@ async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
         # Cancel active run -> immediate follow-up on same session MUST succeed (no 409)
         started.clear()
         gate.clear()
-        t3_task = asyncio.create_task(_run_sse({"user_input": "可取消轮次", "session_id": sid}))
+        t3_task = asyncio.create_task(_run_sse({"user_input": "可取消轮次", **scoped}))
         await asyncio.wait_for(started.wait(), timeout=5.0)
         runs_live = (await client.get("/api/runs")).json()
         rid3 = [r["run_id"] for r in runs_live if r["status"] == "RUNNING"][0]
@@ -454,7 +464,7 @@ async def test_sessions_busy_and_empty_project_scope(tmp_path: Path) -> None:
         # DELETE active run -> cancels task & releases session lock immediately
         started.clear()
         gate.clear()
-        t5_task = asyncio.create_task(_run_sse({"user_input": "将被删除", "session_id": sid}))
+        t5_task = asyncio.create_task(_run_sse({"user_input": "将被删除", **scoped}))
         await asyncio.wait_for(started.wait(), timeout=5.0)
         runs_live = (await client.get("/api/runs")).json()
         rid5 = [r["run_id"] for r in runs_live if r["status"] == "RUNNING"][0]

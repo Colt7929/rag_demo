@@ -202,7 +202,6 @@ async def run_verification_stream(
     """Execute 6-stage pipeline, emit events, and always persist traces."""
     run_uuid = await asyncio.to_thread(_create_run_record_sync, session_factory, req)
     run_id_str = str(run_uuid)
-    completed_units: list[dict[str, Any]] = []
     persisted_trace_idx = 0
     trace_lock = asyncio.Lock()
     ctx_ref: dict[str, RunContext] = {}
@@ -222,7 +221,6 @@ async def run_verification_stream(
 
     async def _wrapped_emit(event: str, payload: dict[str, Any]) -> None:
         if event == "unit_verified":
-            completed_units.append(payload)
             await asyncio.to_thread(_persist_unit_verdict_sync, session_factory, run_uuid, payload)
         await _flush_traces()
         if emit_cb is not None:

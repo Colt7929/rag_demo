@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from src.core.gateway.model_gateway import GatewayResult
+from src.core.orchestrator.evidence import comparison_targets, select_evidence
 from src.core.orchestrator.helpers import (
     aggregate_overall_verdict,
     hard_audit_quotes,
@@ -115,6 +116,7 @@ async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
         if role == "query_rewriter":
             return RewriteOutput(rewritten_query="毕业总学分 培养方案")
         if role == "synthesizer":
+            assert "无关内容" not in str(_rendered.messages)
             return SynthesizerOutput(answer_markdown="证据不足。", referenced_quotes=[])
         if role == "faithfulness_auditor":
             return FaithfulnessAuditOutput(passed=True)
@@ -127,6 +129,7 @@ async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
         gateway=gw, retriever=ret,
     )
     assert "verifier" not in gw.calls
+    assert not res.citations
     assert "query_rewriter" in gw.calls
     assert res.verdicts[0]["verdict"] == "INSUFFICIENT"
     assert res.overall_verdict == "INSUFFICIENT"
@@ -188,6 +191,7 @@ async def test_synthesizer_fabricated_quote_revises_once_then_flags_failed(tmp_p
 async def test_b0_direct_ablation_uses_no_retrieval() -> None:
     def handler(role, _rendered, _n):
         if role == "ablation_direct":
+            assert "HIDDEN_EVIDENCE" not in str(_rendered.messages)
             return AblationDirectOutput(
                 verdict="SUPPORTED", answer_markdown="Direct answer.", referenced_quotes=[], rationale="ok"
             )
@@ -200,11 +204,74 @@ async def test_b0_direct_ablation_uses_no_retrieval() -> None:
             user_input="总学分160。", force_mode="claim_verify", pipeline_mode="b0_direct"
         ),
         gateway=gw, retriever=ret,
+        inline_contexts=[InlineContext("X", "D", "test", "HIDDEN_EVIDENCE")],
     )
     assert ret.calls == []
     assert gw.calls == ["ablation_direct"]
     assert res.citations == []
     assert res.overall_verdict == "SUPPORTED"
+
+
+def _hit(i, doc, version, body, score=0.95):
+    return RetrievedCandidate(str(i), doc, doc, version, None, None, None, body, rerank_score=score)
+
+
+def test_reselect_before_top_k_preserves_scope_and_provenance():
+    pool = [_hit(i, "A", "V1", f"第{i}项") for i in range(3)]
+    pool += [_hit(3, "B", "V10", "甲"), _hit(4, "B", "V10", "乙"),
+             _hit(5, "B", "V10", "乙"), _hit(6, "C", "V2", "乙", 0.81)]
+    r = RetrievalResult(pool[:5], pool, 0.95, 3)
+    out, info = select_evidence(r, ["V1", "V2"])
+    assert info["selected_ev_ids"] == ["0", "1", "2", "3", "6"]
+    assert info["duplicate_count"] == 1 and not info["missing_targets"]
+    assert out.trace_candidates[5].filtered_reason == "duplicate"
+    assert pool[5].filtered_reason is None
+    assert select_evidence(r, ["V1", "V3"])[1]["missing_targets"] == ["V3"]
+    assert comparison_targets("V10 与 V2", ["V1", "V2"]) == []
+    assert comparison_targets("V1 与 V2", ["V1", "V2"]) == ["V1", "V2"]
+
+
+@pytest.mark.parametrize("policy,seconds,want_second", [
+    ("targeted", 120, True), ("targeted", 20, False),
+    ("original", 120, False), ("reselect", 120, False),
+])
+async def test_high_score_with_missing_side(policy, seconds, want_second):
+    query = "V1 与 V2 的存储上限是否相同？"
+    old = _hit(1, "A", "V1", "上限为1GB")
+    new = _hit(2, "B", "V2", "上限为2GB", 0.80)
+
+    class TwoRounds(FakeRetriever):
+        async def rerank_merged(self, query, cands, **kwargs):
+            assert {c.ev_id for c in cands} == {"1", "2"}
+            return RetrievalResult([old], [old, new], old.rerank_score)
+
+    def handler(role, rendered, _n):
+        if role == "decomposer":
+            return DecomposeOutput(units=[AtomicUnit(
+                item_text=query, item_type="question", comparison_targets=["V1", "V2"],
+            )])
+        if role == "verifier":
+            assert ("上限为2GB" in rendered.messages[-1]["content"]) == want_second
+            return VerifierOutput(verdict="INSUFFICIENT")
+        if role == "synthesizer":
+            return SynthesizerOutput(answer_markdown="证据不足")
+        if role == "faithfulness_auditor":
+            return FaithfulnessAuditOutput(passed=True)
+        raise AssertionError(role)
+
+    ret = TwoRounds(RetrievalResult([old], [old], 0.95, 2), RetrievalResult([new], [new], 0.8, 2))
+    res = await run_verification_sync(
+        VerificationRequest(user_input=query, force_mode="question_verify", evidence_policy=policy),
+        gateway=FakeGateway(handler), retriever=ret, run_timeout_s=seconds,
+    )
+    assert len(ret.calls) == 1 + int(want_second)
+    tr = [t for t in res.traces if t["node_name"].startswith("retriever")]
+    assert tr[0]["payload_json"]["budget_skipped"] == (seconds == 20)
+    if want_second:
+        assert "V2" in ret.calls[1][0] and "V1" not in ret.calls[1][0]
+        assert tr[0]["payload_json"]["missing_targets"] == ["V2"]
+        assert tr[1]["payload_json"]["selected_ev_ids"] == ["1", "2"]
+        assert tr[1]["prompt_tokens"] == 0
 
 
 def test_hard_audit_overlap_threshold() -> None:
@@ -324,7 +391,7 @@ async def test_empty_scope_short_circuits_with_zero_llm_calls() -> None:
         ),
         gateway=gw, retriever=ret,
     )
-    assert gw.calls == ["decomposer"]
+    assert gw.calls == []
     assert res_empty_kb.suggested_questions == []
 
     gw.calls.clear()
