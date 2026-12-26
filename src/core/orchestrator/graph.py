@@ -393,7 +393,7 @@ def build_verification_graph(ctx: RunContext):
         targets = unit.get("comparison_targets", [])
         info = {}
         if policy != "original":
-            r1, info = select_evidence(r1, targets, quota=ctx.cfg.per_doc_quota)
+            r1, info = select_evidence(r1, targets, quota=ctx.cfg.per_doc_quota, low_conf=ctx.low_conf)
         missing = info.get("missing_targets", [])
         empty = r1.available_doc_count == 0 and not r1.candidates
         trigger = None
@@ -422,6 +422,8 @@ def build_verification_graph(ctx: RunContext):
         if empty:
             ctx.empty_scope_units.add(item_id)
             return [], True
+        if skip and r1.top_score < ctx.low_conf and ctx.cfg.mode == "full":
+            return [], True
         if not trigger or skip:
             return [_cand_to_dict(c) for c in r1.candidates], False
 
@@ -445,8 +447,10 @@ def build_verification_graph(ctx: RunContext):
             mode=ctx.cfg.retrieval_mode,
             per_doc_quota=ctx.cfg.per_doc_quota,
         )
+        prior_hits = set()
         if policy != "original":
-            r2, _ = select_evidence(r2, targets, quota=ctx.cfg.per_doc_quota)
+            r2, info2 = select_evidence(r2, targets, quota=ctx.cfg.per_doc_quota, low_conf=ctx.low_conf)
+            prior_hits = set(info["target_hit_ids"] + info2["target_hit_ids"])
         merged = await ctx.retriever.rerank_merged(
             query,
             list(r1.candidates) + list(r2.candidates),
@@ -456,7 +460,10 @@ def build_verification_graph(ctx: RunContext):
         merge_info = {}
         if policy != "original":
             merged.available_doc_count = r1.available_doc_count
-            merged, merge_info = select_evidence(merged, targets, quota=ctx.cfg.per_doc_quota)
+            merged, merge_info = select_evidence(
+                merged, targets, quota=ctx.cfg.per_doc_quota,
+                low_conf=ctx.low_conf, prior_hits=prior_hits,
+            )
         ctx.add_trace(
             "retriever_r2", started_offset_ms=rw_started, sub_item_id=item_id, round_no=2,
             rerank_top_score=round(merged.top_score, 4), rewritten_query=rewritten,
@@ -505,7 +512,7 @@ def build_verification_graph(ctx: RunContext):
             rationale = (
                 "当前选定范围内没有已就绪的文档，无法执行证据核查。"
                 if is_empty
-                else "经两轮检索与改写补检，证据重排得分仍低于最低置信阈值，短路判为证据不足。"
+                else "检索结果低于最低重排分阈值，未使用这些片段作出事实判断。"
             )
             verdict = {
                 "item_id": item_id, "seq_no": unit["seq_no"],

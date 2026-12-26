@@ -40,6 +40,7 @@ def _matches(c: RetrievedCandidate, target: str) -> bool:
 
 def select_evidence(
     result: RetrievalResult, targets: list[str], *, top_k: int = 5, quota: int | None = 3,
+    low_conf: float = 0.0, prior_hits: set[str] | None = None,
 ) -> tuple[RetrievalResult, dict]:
     """Reserve a hit for each target before filling by rank, without changing scores."""
     pool = [replace(c, filtered_reason=None) for c in (result.trace_candidates or result.candidates)]
@@ -53,10 +54,15 @@ def select_evidence(
             seen.add(key)
             unique.append(c)
 
+    # A weak keyword mention cannot close a gap. Retain hits qualified under a
+    # previous round's own query without comparing scores from different queries.
+    def eligible(c: RetrievedCandidate, t: str) -> bool:
+        return (c.rerank_score >= low_conf or c.ev_id in (prior_hits or ())) and _matches(c, t)
+
     reserved = []
     for t in targets:
-        if not any(_matches(c, t) for c in reserved):
-            hit = next((c for c in unique if _matches(c, t)), None)
+        if not any(eligible(c, t) for c in reserved):
+            hit = next((c for c in unique if eligible(c, t)), None)
             if hit:
                 reserved.append(hit)
     priority = reserved + [c for c in unique if c not in reserved]
@@ -66,7 +72,8 @@ def select_evidence(
     selected = [c for c in unique if c in chosen]
     info = {
         "targets": targets,
-        "missing_targets": [t for t in targets if not any(_matches(c, t) for c in selected)],
+        "missing_targets": [t for t in targets if not any(eligible(c, t) for c in selected)],
+        "target_hit_ids": [c.ev_id for c in selected if any(eligible(c, t) for t in targets)],
         "duplicate_count": len(pool) - len(unique),
         "selected_ev_ids": [c.ev_id for c in selected],
     }

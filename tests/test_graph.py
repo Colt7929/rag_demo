@@ -119,8 +119,8 @@ async def test_chitchat_zero_retrieval_and_direct_reply() -> None:
     assert gw.calls == []
 
 
-@pytest.mark.asyncio
-async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
+@pytest.mark.parametrize("budget,rounds", [(20, 1), (120, 2)])
+async def test_crag_low_score_round2_short_circuits_insufficient(budget, rounds) -> None:
     low_cand = RetrievedCandidate(
         ev_id="D1_P001_S001", doc_id="d1", doc_name="a.md",
         doc_version="v1", effective_date=None, section_title=None,
@@ -148,12 +148,12 @@ async def test_crag_low_score_round2_short_circuits_insufficient() -> None:
     ret = FakeRetriever(r_low, r_low)
     res = await run_verification_sync(
         VerificationRequest(user_input="总学分160。", pipeline_mode="full"),
-        gateway=gw, retriever=ret,
+        gateway=gw, retriever=ret, run_timeout_s=budget,
     )
     assert "verifier" not in gw.calls
     assert "synthesizer" not in gw.calls and "faithfulness_auditor" not in gw.calls
     assert not res.citations
-    assert "query_rewriter" in gw.calls
+    assert len(ret.calls) == rounds and gw.calls.count("query_rewriter") == rounds - 1
     assert res.verdicts[0]["verdict"] == "INSUFFICIENT"
     assert res.overall_verdict == "INSUFFICIENT"
 
@@ -237,6 +237,15 @@ async def test_b0_direct_ablation_uses_no_retrieval() -> None:
 
 def _hit(i, doc, version, body, score=0.95):
     return RetrievedCandidate(str(i), doc, doc, version, None, None, None, body, rerank_score=score)
+
+
+def test_weak_target_only_counts_after_qualified_hit():
+    hits = [_hit(1, "a", "V1", "大小上限"), _hit(2, "b", "V2", "其他内容", 0.08)]
+    result = RetrievalResult(hits, hits, 0.95, 2)
+    _, first = select_evidence(result, ["V1", "V2"], low_conf=0.38)
+    assert first["missing_targets"] == ["V2"]
+    _, merged = select_evidence(result, ["V1", "V2"], low_conf=0.38, prior_hits={"2"})
+    assert merged["missing_targets"] == []
 
 
 def test_reselect_before_top_k_preserves_scope_and_provenance():
