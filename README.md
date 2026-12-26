@@ -4,6 +4,8 @@
 
 ## 本科毕设与离线验证
 
+**另一台电脑接手**　[给 Gemini 的启动指令](docs/thesis/GEMINI-START.md) · [真实环境联调步骤](docs/thesis/04-gemini-handoff.md) · [12 条开发样例](docs/thesis/dev-set/cases.json) · [测试报告模板](docs/thesis/05-test-report-template.md)
+
 本轮以声明核查为主，问答为辅。先阅读[实施计划](docs/thesis/01-implementation-plan.md)、[证据选择与裁决设计](docs/thesis/02-evidence-design.md)和[验证记录与实验方案](docs/thesis/03-validation-and-experiments.md)。旧版设计与里程碑保留作演进记录。
 
 使用独立 Python 3.12 环境即可运行以下命令。默认测试使用模拟数据和临时库，不需要 PostgreSQL、模型权重或密钥。
@@ -15,6 +17,7 @@ $env:ANONYMIZED_TELEMETRY = 'False'
 $env:HF_HUB_OFFLINE = '1'
 $env:LANGSMITH_TRACING = 'false'
 python -m pytest tests -q -o addopts= -rs
+python -m scripts.handoff
 python -m scripts.score_evidence docs/thesis/mock-run.json --group old new --group direct
 ```
 
