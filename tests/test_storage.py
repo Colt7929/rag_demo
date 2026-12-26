@@ -24,6 +24,12 @@ from src.storage.models import (
 from sqlalchemy.orm import sessionmaker
 
 
+pg_only = pytest.mark.skipif(
+    os.getenv("REQUIRE_PG") != "1",
+    reason="PostgreSQL integration requires REQUIRE_PG=1",
+)
+
+
 def _get_test_db_url() -> str:
     return os.getenv("TEST_DATABASE_URL") or (
         "postgresql+psycopg://postgres:ev_verify_dev@127.0.0.1:5432/evidence_verify_test"
@@ -58,19 +64,11 @@ def test_exact_9_tables_and_column_constraints() -> None:
     assert "depends_on" not in cv_cols and "cited_ev_ids" not in cv_cols
 
 
+@pg_only
 def test_9_tables_and_cascade() -> None:
     """Create 9 tables in PG, verify doc_seq monotonicity and FK semantics."""
     url = _get_test_db_url()
     engine = create_db_engine(url)
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1")
-    except Exception as exc:
-        engine.dispose()
-        if os.getenv("REQUIRE_PG") == "1":
-            raise AssertionError(f"PostgreSQL required but unavailable at {url}: {exc}") from exc
-        pytest.skip(f"PostgreSQL unavailable at {url}: {exc}")
-
     init_db(engine)
     inspector = inspect(engine)
     assert set(Base.metadata.tables.keys()).issubset(set(inspector.get_table_names()))
@@ -232,20 +230,12 @@ def test_project_set_null_and_session_cascade_sqlite() -> None:
     engine.dispose()
 
 
+@pg_only
 def test_history_turns_and_stale_running_recovery_pg() -> None:
     from src.storage.repositories import get_session_history_turns, recover_stale_running_runs
 
     url = _get_test_db_url()
     engine = create_db_engine(url)
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1")
-    except Exception as exc:
-        engine.dispose()
-        if os.getenv("REQUIRE_PG") == "1":
-            raise AssertionError(f"PostgreSQL required but unavailable at {url}: {exc}") from exc
-        pytest.skip(f"PostgreSQL unavailable at {url}: {exc}")
-
     init_db(engine)
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
     with SessionLocal() as s:
@@ -291,21 +281,13 @@ def test_history_turns_and_stale_running_recovery_pg() -> None:
     engine.dispose()
 
 
+@pg_only
 def test_insert_chunks_with_nul_control_bytes_pg() -> None:
     from src.core.retrieval.chunker import chunk_document
     from src.core.retrieval.parser import parse_document
 
     url = _get_test_db_url()
     engine = create_db_engine(url)
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1")
-    except Exception as exc:
-        engine.dispose()
-        if os.getenv("REQUIRE_PG") == "1":
-            raise AssertionError(f"PostgreSQL required but unavailable at {url}: {exc}") from exc
-        pytest.skip(f"PostgreSQL unavailable at {url}: {exc}")
-
     init_db(engine)
     raw = "# 特性\x00标题\n\nIWR1843AOP\x00支持 76GHz\x07 至 81GHz\x0c，结温 -40 至 125°C。\n".encode("utf-8")
     parsed = parse_document(raw, "md")

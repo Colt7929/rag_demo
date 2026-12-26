@@ -1,6 +1,10 @@
 # Secrets & local environment
 .env
 .env.local
+*.env
+.env.*
+!.env.example
+.venv*/
 
 # Python
 __pycache__/
